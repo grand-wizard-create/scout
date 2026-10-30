@@ -171,7 +171,7 @@ def test_the_mission_can_come_from_the_settings(main):
 
 
 @pytest.mark.parametrize(("action", "meters", "degrees"), [
-    ("forward_short", 0.25, 0.0), ("forward_long", 0.5, 0.0), ("back", -0.2, 0.0),
+    ("forward_short", 0.25, 0.0), ("forward_long", 0.5, 0.0),
     ("turn_left_30", 0.0, 30.0), ("turn_right_30", 0.0, -30.0),
     ("turn_left_90", 0.0, 90.0), ("turn_right_90", 0.0, -90.0),
 ])
@@ -193,11 +193,11 @@ def test_each_move_goes_its_way_slowly_then_stops(main, action, meters, degrees)
 
 
 def test_no_command_ever_passes_the_caps(main):
-    script = ["forward_long", "turn_left_90", "forward_long", "back", "turn_right_30", "forward_short", "found"]
+    script = ["forward_long", "turn_left_90", "forward_long", "turn_right_30", "forward_short", "found"]
     app, robot, brain, clock = _setup(main, script)
     _run(app, clock)
     drives = _drives(robot)
-    assert len(drives) == 6
+    assert len(drives) == 5
     for vx, vy, vyaw in drives:
         assert abs(vx) <= main.MAX_LINEAR_SPEED_M_S and abs(vyaw) <= main.MAX_TURN_SPEED_RAD_S and vy == 0.0
         assert not (vx and vyaw)
@@ -213,9 +213,14 @@ def test_the_drive_check_refuses_anything_past_the_caps(main):
 
 
 def test_every_move_is_short(main):
-    for move in main.MOVES.values():
+    for move in (*main.MOVES.values(), main.BACK_OFF):
         assert abs(move.meters) <= 0.5 and abs(move.degrees) <= 90
-        assert move.timeout_s == pytest.approx(1.5 * move.expected_s + 0.5)
+        assert move.timeout_s <= 1.5 * move.expected_s + 0.5 + 1e-9 and move.timeout_s < move.guard_s
+        if not move.is_turn:
+            late = move.guard_s + main.GUARD_POLL_S                          # the guard looks this late at most
+            assert abs(move.command()[0]) * late <= 0.55 + 1e-9              # by time, whatever the odometry says
+            assert move.timeout_s > move.expected_s
+    assert main.MOVES["back"].meters == -0.1 and main.BACK_OFF.meters == -0.1
 
 
 def test_the_robot_is_still_while_the_model_thinks_and_settles_before_each_picture(main):
@@ -346,7 +351,7 @@ def test_a_forward_move_starts_the_turn_count_again(main):
 
 
 def test_the_step_budget_ends_the_mission(main, caplog):
-    app, robot, brain, clock = _setup(main, ["forward_short", "back"] * 20)
+    app, robot, brain, clock = _setup(main, ["turn_left_90", "turn_left_90", "forward_short"] * 9)
     with caplog.at_level("INFO", logger="scout"):
         _run(app, clock)
     assert len(brain.asked) == main.MAX_STEPS and len(_drives(robot)) == main.MAX_STEPS
@@ -369,23 +374,116 @@ def test_the_run_time_limit_ends_the_run(main, caplog):
     assert app.finish_calls and "its limit for one run" in _ended(caplog)
 
 
-def test_the_cost_budget_ends_the_mission(main, caplog):
-    write_settings(main, max_cost_usd=0.05)
-    app, robot, brain, clock = _setup(main, ["turn_left_30", "turn_right_30", "back", "back", "back"])
-    brain.cost = 0.02
+def test_the_cost_budget_is_never_passed(main, caplog):
+    """Before each call Scout holds back the most a step could cost, so the run stops short of the budget."""
+    write_settings(main, max_cost_usd=0.40)
+    app, robot, brain, clock = _setup(main, ["turn_left_90", "turn_left_90", "forward_short"] * 8)
+    brain.cost = 0.03
     with caplog.at_level("INFO", logger="scout"):
         _run(app, clock)
-    assert len(brain.asked) == 3 and "model budget of $0.05" in _ended(caplog)
+    worst = main.worst_case_decision(OPUS, HAIKU)
+    assert len(brain.asked) == math.floor((0.40 - worst) / 0.03) + 1 == 11
+    assert app.spent == pytest.approx(0.33) and app.spent <= 0.40
+    assert "model budget of $0.40" in _ended(caplog)
+
+
+def test_a_budget_below_one_step_runs_no_step(main, caplog):
+    write_settings(main, max_cost_usd=0.05)
+    app, robot, brain, clock = _setup(main, ["forward_long"])
+    with caplog.at_level("INFO", logger="scout"):
+        _run(app, clock)
+    assert brain.asked == [] and _drives(robot) == [] and "less than one step could cost" in caplog.text
+
+
+def test_an_unanswered_call_counts_at_its_most(main, caplog):
+    app, robot, brain, clock = _setup(main, [])
+    app.inline = False
+    gate = threading.Event()
+    brain.script = [lambda text: gate.wait(30) or "forward_long"]
+    try:
+        with caplog.at_level("INFO", logger="scout"):
+            _run(app, clock)
+    finally:
+        gate.set()
+    assert app.spent == pytest.approx(main.worst_case_decision(OPUS, HAIKU))
+    assert "the unanswered one counted at its most" in caplog.text
+
+
+def test_a_failed_paid_call_is_counted(main):
+    failed = main.ModelError("OpenRouter timed out (408)")
+    failed.cost_usd = 0.05
+    app, robot, brain, clock = _setup(main, [failed])
+    _run(app, clock)
+    assert app.spent == pytest.approx(0.05)
 
 
 def test_no_drive_ends_past_the_leash(main):
-    script = ["forward_long"] * 8 + ["found"]
+    script = ["forward_long"] * 5 + ["found"]
     app, robot, brain, clock = _setup(main, script, room=10.0)
     _run(app, clock)
-    assert len(_drives(robot)) == 5 and 2.5 <= robot.x <= 2.55          # a sixth would end past 3 m
-    assert all(math.hypot(robot.x, robot.y) <= main.LEASH_M for _ in [0])
-    assert "not done, it would end more than 3 m from the start" in brain.asked[6][1]
+    assert main.LEASH_M == 1.2
+    assert len(_drives(robot)) == 2 and 1.0 <= robot.x <= 1.02          # a third would end past 1.2 m
+    assert "not done, it would end more than 1.2 m from where the run started" in brain.asked[3][1]
     assert app.voice.said[-1] == "Found it."
+
+
+def test_a_new_ask_keeps_the_leash_origin_for_the_whole_run(main):
+    app, robot, brain, clock = _setup(main, [])
+    brain.script = ["forward_long", lambda text: ask(main, "find the blue chair") and "forward_long",
+                    "forward_long", "found"]
+    _run(app, clock)
+    assert robot.names().count("reset_odometry") == 1
+    assert "Mission: find the blue chair" in brain.asked[2][1]
+    assert len(_drives(robot)) == 2 and robot.x <= 1.02
+    assert "more than 1.2 m from where the run started" in brain.asked[3][1]
+
+
+def test_back_is_not_done_without_a_bump(main):
+    app, robot, brain, clock = _setup(main, ["back", "found"])
+    _run(app, clock)
+    assert _drives(robot) == []
+    assert "back: not done, backing up is only for right after a bump" in brain.asked[1][1]
+
+
+def test_back_right_after_a_bump_goes_0_1_m(main):
+    script = ["forward_long", "back", "back", "found"]
+    app, robot, brain, clock = _setup(main, script, robot_cls=FakeCreate2WithSensors, boxes=(Box(0.4, -1, 0.6, 1),))
+    _run(app, clock)
+    drives = _drives(robot)
+    assert [d[0] for d in drives] == [0.12, -0.12, -0.12]          # the drive, the back-off, the model's back
+    assert robot.x == pytest.approx(0.23 - 0.2, abs=0.02)
+    assert "back (0.1 m) is allowed this step" in brain.asked[1][1]
+    assert "back: not done" in brain.asked[3][1]                     # a second back, not right after a bump
+
+
+def test_a_drive_whose_odometry_sticks_stops_by_its_time_cap(main, caplog):
+    """No drive can go past 0.55 m, whatever the odometry says."""
+    app, robot, brain, clock = _setup(main, ["forward_long", "forward_long"], room=10.0)
+    robot.odometry_counts = False
+    with caplog.at_level("INFO", logger="scout"):
+        _run(app, clock)
+    assert len(_drives(robot)) == 1 and not robot.moving()
+    assert robot.x <= 0.55 and "only drove 0.00 m" in _ended(caplog)
+
+
+def test_out_of_date_odometry_stops_the_move(main, caplog):
+    app, robot, brain, clock = _setup(main, ["forward_long"])
+
+    def each(app):
+        if app.phase == "moving" and robot.x > 0.1:
+            robot.telemetry_age = 2.0
+
+    with caplog.at_level("INFO", logger="scout"):
+        run_ticks(app, clock, TICKS, each=each)
+    assert not robot.moving() and robot.x < 0.2 and "odometry is out of date" in _ended(caplog)
+
+
+def test_odometry_that_is_not_a_number_stops_everything(main, caplog):
+    app, robot, brain, clock = _setup(main, ["forward_long"])
+    robot.get_odometry = lambda: [float("nan"), 0.0, 0.0]
+    with caplog.at_level("INFO", logger="scout"):
+        _run(app, clock)
+    assert _drives(robot) == [] and "odometry isn't a number" in _ended(caplog)
 
 
 def test_no_picture_stops_and_says_why(main, caplog):
@@ -408,9 +506,13 @@ def test_the_guard_stops_the_wheels_if_a_move_outlives_its_limit(main):
     pose = app._pose()
     app._start_move(main.MOVES["forward_long"], "forward_long", pose, clock())
     assert robot.moving()
-    clock.advance(main.MOVES["forward_long"].timeout_s + main.GUARD_GRACE_S + 0.1)   # the loop is stuck
+    clock.advance(main.MOVES["forward_long"].guard_s - 0.05)
+    time.sleep(0.15)
+    assert app.guard.fired == 0
+    clock.advance(0.06)                                                       # the loop is stuck
     Waiter(2.0).until(lambda: app.guard.fired == 1, "the guard")
     assert not robot.moving() and "emergency_stop" in robot.names()
+    assert robot.x <= 0.55
     app.guard.close()
 
 
@@ -843,6 +945,9 @@ def test_the_readme_has_the_key_line_the_ask_helper_and_the_checklist():
     assert "read -rs" in readme and "~/.monorobot/secrets/openrouter.key" in readme and "umask 077" in readme
     assert "ask()" in readme and "~/.monorobot/data/scout/request.txt" in readme
     assert "Safe mode" in readme and "checklist" in readme.lower()
+    assert "1.5 m in radius" in readme and "within 2 m" in readme and "no command timeout" in readme
+    assert "press Stop first" in readme and "lift the robot" not in readme and "long USB extension" not in readme
+    assert "SCOUT_OPENROUTER_URL` is a test hook only" in readme and "1.2 m" in readme
     for claim in ("zero-shot", "autonomous navigation", "end-to-end", "the model controls the motors"):
         assert claim not in readme.replace("Don't say", "").split("## Honest", 1)[0].lower()
 

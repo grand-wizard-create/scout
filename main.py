@@ -77,15 +77,19 @@ LINEAR_SPEED_M_S = 0.12      # every drive, forward or back
 TURN_SPEED_RAD_S = 0.6       # every turn on the spot
 MAX_LINEAR_SPEED_M_S = 0.15  # _drive() refuses anything faster, whatever happens
 MAX_TURN_SPEED_RAD_S = 0.8
-MAX_MOVE_M = 0.5             # no single drive is longer
-LEASH_M = 3.0                # no drive may end further than this from where the mission began
-BACK_OFF_M = 0.10            # after a bump (when the bumpers are readable)
+MAX_MOVE_M = 0.5             # no single drive is longer, by the odometry
+MAX_DRIVE_M = 0.55           # and none runs long enough to go further at its speed, whatever the odometry says
+LEASH_M = 1.2                # no drive may end further than this from where the run began, by the odometry
+BACK_M = 0.10                # backward drives (blind: the camera faces forward), only right after a bump
 SETTLE_S = 0.5               # still after each move, before the next picture
 MOVE_TIMEOUT_FACTOR = 1.5    # a move ends by 1.5 times its expected time...
-MOVE_TIMEOUT_EXTRA_S = 0.5   # ...plus this
+MOVE_TIMEOUT_EXTRA_S = 0.5   # ...plus this; a drive also GUARD_MARGIN_S before the guard's time
+GUARD_MARGIN_S = 0.2
+GUARD_POLL_S = 0.05          # the guard thread looks this often; it fires two looks before a drive's cap
 SHORT_FRACTION = 0.5         # ended by its time limit with less than this much of its way done: blocked
-GUARD_GRACE_S = 1.0          # the guard thread stops the wheels when a move outlives its limit by this
+GUARD_GRACE_S = 1.0          # the guard thread stops a turn that outlives its limit by this (a drive at its cap)
 SENSOR_MAX_AGE_S = 1.0       # an older bumper reading is no reading
+ODOMETRY_MAX_AGE_S = 0.5     # an older telemetry frame (where odometry comes from) is no odometry
 OI_MODE_SAFE = 2
 
 # --------------------------------------------------------------------------- budgets
@@ -113,11 +117,13 @@ DEFAULT_EFFORT = "low"
 EFFORTS = ("low", "medium", "high")
 REQUEST_TIMEOUT_S = 25.0
 MAX_TOKENS = 3000            # reasoning plus the answer
+INPUT_TOKENS_MAX = 4000      # more than one step's picture, rules and history: for the worst-case cost
 MAX_RESPONSE_BYTES = 1_000_000
 JPEG_WIDTH = 1024
 JPEG_QUALITY = 80
 SEEN_MAX = 150
 SAY_MAX = 100
+SPOKEN_MAX = 200             # what /usr/bin/say gets, at most
 MISSION_MAX = 200
 HISTORY_STEPS = 3
 # Per million tokens, input and output (OpenRouter's list, 2026-10-30): for the cost line when the
@@ -165,8 +171,24 @@ class Move:
         return self.goal / (TURN_SPEED_RAD_S if self.is_turn else LINEAR_SPEED_M_S)
 
     @property
-    def timeout_s(self) -> float:
+    def cap_s(self) -> float | None:
+        """A drive's time cap: at its speed it can't go further than ``MAX_DRIVE_M`` in this time. None for a turn."""
+        return None if self.is_turn else MAX_DRIVE_M / LINEAR_SPEED_M_S
+
+    @property
+    def _limit_s(self) -> float:
         return MOVE_TIMEOUT_FACTOR * self.expected_s + MOVE_TIMEOUT_EXTRA_S
+
+    @property
+    def guard_s(self) -> float:
+        """When the guard thread stops the wheels if the loop hasn't: before a drive's cap, after a turn's limit."""
+        late = self._limit_s + GUARD_GRACE_S
+        return late if self.cap_s is None else min(late, self.cap_s - 2 * GUARD_POLL_S)
+
+    @property
+    def timeout_s(self) -> float:
+        """When the loop ends the move, done or not."""
+        return self._limit_s if self.cap_s is None else min(self._limit_s, self.guard_s - GUARD_MARGIN_S)
 
     def command(self) -> tuple[float, float]:
         """``(vx m/s, vyaw rad/s)`` for ``move_base``."""
@@ -178,7 +200,7 @@ class Move:
 MOVES: dict[str, Move] = {m.name: m for m in (
     Move("forward_short", meters=0.25, words="drive 0.25 m forward"),
     Move("forward_long", meters=0.5, words="drive 0.5 m forward"),
-    Move("back", meters=-0.2, words="drive 0.2 m backward"),
+    Move("back", meters=-BACK_M, words="drive 0.1 m backward, only right after a bump (the camera can't see behind)"),
     Move("turn_left_30", degrees=30.0, words="turn 30 degrees to the left on the spot"),
     Move("turn_right_30", degrees=-30.0, words="turn 30 degrees to the right on the spot"),
     Move("turn_left_90", degrees=90.0, words="turn 90 degrees to the left on the spot"),
@@ -186,7 +208,7 @@ MOVES: dict[str, Move] = {m.name: m for m in (
 )}
 FOUND, GIVE_UP = "found", "give_up"
 ACTIONS: tuple[str, ...] = (*MOVES, FOUND, GIVE_UP)
-BACK_OFF = Move("back_off", meters=-BACK_OFF_M, words="back off 10 cm")
+BACK_OFF = Move("back_off", meters=-BACK_M, words="back off 10 cm")
 FORWARD = frozenset({"forward_short", "forward_long"})
 
 
@@ -196,6 +218,11 @@ def check_moves() -> None:
         vx, vyaw = move.command()
         if abs(move.meters) > MAX_MOVE_M or abs(vx) > MAX_LINEAR_SPEED_M_S or abs(vyaw) > MAX_TURN_SPEED_RAD_S:
             raise RuntimeError(f"move {move.name} is outside Scout's caps")
+        if move.meters < 0 and abs(move.meters) > BACK_M:
+            raise RuntimeError(f"move {move.name} backs up further than {BACK_M} m")
+        late = move.guard_s + GUARD_POLL_S
+        if not move.is_turn and (abs(vx) * late > MAX_DRIVE_M + 1e-9 or move.timeout_s >= move.guard_s):
+            raise RuntimeError(f"move {move.name} could run past {MAX_DRIVE_M} m")
 
 
 ANSWER_SCHEMA: dict[str, Any] = {
@@ -217,7 +244,8 @@ SYSTEM_PROMPT = "\n".join([
     f"- {FOUND}: the thing in the mission is right in front of the robot and fills a good part of the picture",
     f"- {GIVE_UP}: you can't find it, or it isn't safe to go on",
     "Rules:",
-    "- Never drive toward anything closer than about half a metre. If something is close ahead, turn or go back.",
+    "- Never drive toward anything closer than about half a metre. If something is close ahead, turn.",
+    "- back is only for right after a bump: at any other time it is not done.",
     "- Stairs, a drop, a table edge or anything fragile ahead: turn away, or give up.",
     "- Prefer turning to look around before driving far.",
     f"- At most {MAX_TURNS_IN_A_ROW} turns in a row: a fourth turn without driving forward ends the mission.",
@@ -492,11 +520,18 @@ def encode_jpeg(frame: Any, width: int = JPEG_WIDTH, quality: int = JPEG_QUALITY
 
 
 class ModelError(RuntimeError):
-    """The model gave no usable reply. ``retryable``: another model may still answer (a timeout, a 5xx, a 429)."""
+    """The model gave no usable reply. ``retryable``: another model may still answer (a timeout, a 5xx, a 429).
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    ``maybe_billed``: the request reached OpenRouter and may have been charged (a timeout, a 5xx, a broken
+    answer). ``cost_usd`` is what the failed attempts are counted at: their own cost when the answer said,
+    else the most they could have cost.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False, maybe_billed: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.maybe_billed = maybe_billed
+        self.cost_usd = 0.0
 
 
 class Refusal(ModelError):
@@ -553,8 +588,34 @@ def estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
     return (tokens_in * price_in + tokens_out * price_out) / 1_000_000
 
 
+def worst_case_attempt(models: list[str]) -> float:
+    """The most one request to ``models`` can cost: a full picture and prompt in, every token out, the dearest model."""
+    return max(estimate_cost(m, INPUT_TOKENS_MAX, MAX_TOKENS) for m in models)
+
+
+def worst_case_decision(model: str, fallback: str) -> float:
+    """The most one decision can cost: the first request, and the one to the fallback model after it."""
+    if fallback in ("", model):
+        return worst_case_attempt([model])
+    return worst_case_attempt([model, fallback]) + worst_case_attempt([fallback])
+
+
+def _usage_cost(data: Mapping[str, Any]) -> float | None:
+    """What an answer says it cost, else an estimate from its token counts, else None."""
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    cost = usage.get("cost")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0:
+        return float(cost)
+    tokens_in, tokens_out = _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
+    if tokens_in or tokens_out:
+        model = data.get("model") if isinstance(data.get("model"), str) else ""
+        return estimate_cost(model, tokens_in, tokens_out)
+    return None
+
+
 def base_url() -> str:
-    """OpenRouter's address. ``SCOUT_OPENROUTER_URL`` counts only for a loopback http address (a test's stand-in)."""
+    """OpenRouter's address. ``SCOUT_OPENROUTER_URL`` is a test hook only: it counts for a loopback http address
+    (a test's stand-in on this computer) and nothing else. Robot App Store never passes it to an app."""
     override = os.environ.get(BASE_URL_ENV, "").strip()
     if override:
         parts = urllib.parse.urlsplit(override)
@@ -587,6 +648,14 @@ _STATUS_WORDS = {
     503: "No model provider can take this request now (503)",
 }
 _RETRYABLE = frozenset({408, 429, 500, 502, 503, 504})
+_MAYBE_BILLED = frozenset({408, 500, 502, 503, 504})
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect: a request, and the key with it, goes to OpenRouter's own address or nowhere."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
 
 
 class OpenRouter:
@@ -601,6 +670,10 @@ class OpenRouter:
         self.url = (url or base_url()).rstrip("/")
         self.timeout_s = timeout_s
         self._ssl = _ssl_context() if self.url.startswith("https:") else None
+        handlers: list[Any] = [_NoRedirect()]
+        if self._ssl is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=self._ssl))
+        self._opener = urllib.request.build_opener(*handlers)
 
     def __repr__(self) -> str:
         return f"OpenRouter(model={self.model!r}, fallback={self.fallback!r})"
@@ -614,16 +687,28 @@ class OpenRouter:
             return f"OpenRouter key works: ${left:,.2f} of credit left on it."
         return "OpenRouter key works (no credit limit is set on it; OpenRouter suggests one)."
 
+    def worst_case(self) -> float:
+        """The most one ``decide()`` can cost."""
+        return worst_case_decision(self.model, self.fallback)
+
     def decide(self, system: str, text: str, jpeg: bytes) -> Reply:
-        """The model's text for ``text`` and the picture. Tries the fallback once on a retryable failure."""
+        """The model's text for ``text`` and the picture. Tries the fallback once on a retryable failure.
+
+        The reply's (or the error's) ``cost_usd`` counts every attempt that may have been charged.
+        """
         models = [self.model] if self.fallback in ("", self.model) else [self.model, self.fallback]
         try:
             return self._ask(models, system, text, jpeg)
-        except ModelError as exc:
-            if not exc.retryable or len(models) == 1:
+        except ModelError as first:
+            if not first.retryable or len(models) == 1:
                 raise
-            log.warning("%s. Asking %s instead.", exc, self.fallback)
-            reply = self._ask([self.fallback], system, text, jpeg)
+            log.warning("%s. Asking %s instead.", first, self.fallback)
+            try:
+                reply = self._ask([self.fallback], system, text, jpeg)
+            except ModelError as second:
+                second.cost_usd += first.cost_usd
+                raise second from None
+            reply.cost_usd += first.cost_usd
             reply.fell_back = True
             return reply
 
@@ -652,8 +737,17 @@ class OpenRouter:
         return body
 
     def _ask(self, models: list[str], system: str, text: str, jpeg: bytes) -> Reply:
-        data = self._call("POST", "/chat/completions", self.request_body(models, system, text, jpeg))
-        return self._reply(data, models[0])
+        try:
+            data = self._call("POST", "/chat/completions", self.request_body(models, system, text, jpeg))
+        except ModelError as exc:
+            exc.cost_usd = worst_case_attempt(models) if exc.maybe_billed else 0.0
+            raise
+        try:
+            return self._reply(data, models[0])
+        except ModelError as exc:                 # an answer came: it may have been charged
+            known = _usage_cost(data)
+            exc.cost_usd = worst_case_attempt(models) if known is None else known
+            raise
 
     def _reply(self, data: dict[str, Any], asked: str) -> Reply:
         error = data.get("error")
@@ -683,36 +777,40 @@ class OpenRouter:
         tokens_in = _count(usage.get("prompt_tokens"))
         tokens_out = _count(usage.get("completion_tokens"))
         model = data.get("model") if isinstance(data.get("model"), str) else asked
-        cost = usage.get("cost")
-        if not isinstance(cost, (int, float)) or isinstance(cost, bool) or not math.isfinite(cost) or cost < 0:
-            cost = estimate_cost(model, tokens_in, tokens_out)
+        cost = _usage_cost({**data, "model": model})
+        if cost is None:
+            cost = worst_case_attempt([model])    # an answer that says nothing of its cost counts at its most
         return Reply(content=content, model=clean_text(model, 80), tokens_in=tokens_in, tokens_out=tokens_out,
                      cost_usd=float(cost))
 
     def _call(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
-        headers = {
-            "Authorization": f"Bearer {self._key}",
-            "Accept": "application/json",
-            "X-OpenRouter-Title": "Scout",
-        }
+        headers = {"Accept": "application/json", "X-OpenRouter-Title": "Scout"}
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self.url + path, data=data, headers=headers, method=method)
+        # Never copied to another request, and no redirect is followed (_NoRedirect): the key reaches this URL only.
+        request.add_unredirected_header("Authorization", f"Bearer {self._key}")
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s, context=self._ssl) as response:
+            with self._opener.open(request, timeout=self.timeout_s) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:
+                raise ModelError(f"OpenRouter answered with a redirect ({exc.code}). Scout never follows one, "
+                                 "so the key went nowhere else") from None
             words = _STATUS_WORDS.get(exc.code, f"OpenRouter answered with status {exc.code}")
             detail = _http_error_detail(exc)
-            raise ModelError(f"{words}{': ' + detail if detail else ''}", retryable=exc.code in _RETRYABLE) from None
+            raise ModelError(f"{words}{': ' + detail if detail else ''}", retryable=exc.code in _RETRYABLE,
+                             maybe_billed=exc.code in _MAYBE_BILLED) from None
         except TimeoutError:
-            raise ModelError(f"OpenRouter didn't answer within {self.timeout_s:.0f} s", retryable=True) from None
+            raise ModelError(f"OpenRouter didn't answer within {self.timeout_s:.0f} s", retryable=True,
+                             maybe_billed=True) from None
         except urllib.error.URLError as exc:
             reason = exc.reason
             if isinstance(reason, TimeoutError):
-                raise ModelError(f"OpenRouter didn't answer within {self.timeout_s:.0f} s", retryable=True) from None
+                raise ModelError(f"OpenRouter didn't answer within {self.timeout_s:.0f} s", retryable=True,
+                                 maybe_billed=True) from None
             if isinstance(reason, ssl.SSLError):
                 raise ModelError(
                     f"TLS to OpenRouter failed ({clean_text(str(reason), 120)}). If this Python can't check "
@@ -720,15 +818,16 @@ class OpenRouter:
                 ) from None
             raise ModelError(f"Can't reach OpenRouter ({clean_text(str(reason), 120)})", retryable=True) from None
         except (ConnectionError, OSError) as exc:
-            raise ModelError(f"The connection to OpenRouter failed ({type(exc).__name__})", retryable=True) from None
+            raise ModelError(f"The connection to OpenRouter failed ({type(exc).__name__})", retryable=True,
+                             maybe_billed=True) from None
         if len(raw) > MAX_RESPONSE_BYTES:
-            raise ModelError("OpenRouter's answer was too big")
+            raise ModelError("OpenRouter's answer was too big", maybe_billed=True)
         try:
             parsed = json.loads(raw)
         except ValueError:
-            raise ModelError("OpenRouter's answer was not JSON", retryable=True) from None
+            raise ModelError("OpenRouter's answer was not JSON", retryable=True, maybe_billed=True) from None
         if not isinstance(parsed, dict):
-            raise ModelError("OpenRouter's answer was not a JSON object", retryable=True)
+            raise ModelError("OpenRouter's answer was not a JSON object", retryable=True, maybe_billed=True)
         return parsed
 
 
@@ -760,6 +859,19 @@ def _http_error_detail(exc: urllib.error.HTTPError) -> str:
 # --------------------------------------------------------------------------- helpers the app uses
 
 
+_UNSPEAKABLE = re.compile(r"[^\w .,!?'\";:()%&+-]")
+
+
+def speakable(text: Any, limit: int = SPOKEN_MAX) -> str:
+    """Plain words for ``/usr/bin/say``: letters, digits, spaces and plain punctuation, never a leading dash.
+
+    ``say`` reads options joined to their value (``-f<file>`` reads a file aloud, ``-o<file>`` writes one), so
+    nothing it is handed may look like one; ``Voice`` also puts ``--`` before the text.
+    """
+    text = _UNSPEAKABLE.sub(" ", clean_text(text, 4 * limit))
+    return " ".join(text.split()).lstrip("- ").strip()[:limit].rstrip()
+
+
 class Voice:
     """Speaks through macOS's ``/usr/bin/say``, one sentence at a time; quiet where it isn't, or with speak off."""
 
@@ -770,7 +882,7 @@ class Voice:
         self._proc: subprocess.Popen[bytes] | None = None
 
     def say(self, text: str) -> None:
-        text = clean_text(text, 2 * SAY_MAX).lstrip("-").strip()
+        text = speakable(text)
         if not text:
             return
         self.said.append(text)
@@ -778,7 +890,7 @@ class Voice:
             return
         self.stop()
         try:
-            self._proc = subprocess.Popen([self.program, text], stdin=subprocess.DEVNULL,
+            self._proc = subprocess.Popen([self.program, "--", text], stdin=subprocess.DEVNULL,
                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             self.enabled = False
@@ -842,7 +954,7 @@ class MoveGuard:
         self._closed.set()
 
     def _watch(self) -> None:
-        while not self._closed.wait(0.05):
+        while not self._closed.wait(GUARD_POLL_S):
             with self._lock:
                 due = self._deadline is not None and self.clock() > self._deadline
                 if due:
@@ -914,9 +1026,14 @@ class Mission:
     steps: int = 0
     turns_in_row: int = 0
     bumps: int = 0
+    just_bumped: bool = False     # the last step ended at a bump: back is allowed this step
     invalid: int = 0
     retry_note: str = ""
     history: list[str] = field(default_factory=list)
+
+
+class OdometryProblem(RuntimeError):
+    """The odometry can't be trusted (out of date, or not a number): the robot stops and the mission ends."""
 
 
 # --------------------------------------------------------------------------- the app
@@ -943,6 +1060,7 @@ class Scout(App):
         check_moves()
         self.phase = "setup"
         self.robot.stop_base()                    # still, before anything else
+        self.robot.reset_odometry()               # the leash counts from here, for the whole run
         self.data = data_dir()
         self.settings, warnings = load_settings(self.data / "settings.json")
         for warning in warnings:
@@ -979,6 +1097,9 @@ class Scout(App):
                                     effort=self.settings.effort)
         log.info("Model %s at effort %s, fallback %s.", self.settings.model, self.settings.effort,
                  self.settings.fallback_model)
+        if self._worst_case() > self.settings.max_cost_usd:
+            log.warning("max_cost_usd ($%.2f) is less than one step could cost ($%.2f), so no step will run.",
+                        self.settings.max_cost_usd, self._worst_case())
         try:
             log.info(self.brain.check())
         except ModelError as exc:
@@ -997,7 +1118,8 @@ class Scout(App):
         self.settle_until = now
         self.last_seq: int | None = None
         self.next_waiting_note = now
-        self.spent = 0.0
+        self.spent = 0.0                          # every call's cost, an unanswered one at its most
+        self.reserved = 0.0                       # held back for the call under way
         self.calls = 0
         self.ended_by_app = False
         self.guard = MoveGuard(self.robot, self.clock)
@@ -1045,7 +1167,10 @@ class Scout(App):
             self.pending = new
             if self.mission is not None:
                 log.info('New mission received: "%s". It starts after this step.', new)
-        getattr(self, f"_{self.phase}")(now)
+        try:
+            getattr(self, f"_{self.phase}")(now)
+        except OdometryProblem as exc:
+            self._end(str(exc))
 
     def _waiting(self, now: float) -> None:
         if self.pending:
@@ -1057,7 +1182,6 @@ class Scout(App):
     def _start_mission(self, text: str, now: float) -> None:
         self.pending = None
         self.mission = Mission(text=text, started=now)
-        self.robot.reset_odometry()
         log.info('Mission: "%s". Up to %d steps or %d minutes.', text, MAX_STEPS, round(MISSION_TIME_S / 60))
         self.voice.say(f"Looking for: {text}")
         self._quietly(self.robot.display, "LOOK")
@@ -1078,8 +1202,9 @@ class Scout(App):
         if now - mission.started > MISSION_TIME_S:
             self._end(f"{MISSION_TIME_S / 60:.0f} minutes are up and I didn't find it.")
             return
-        if self.spent >= self.settings.max_cost_usd:
-            self._end(f"This run has spent its model budget of ${self.settings.max_cost_usd:.2f}.")
+        reserve = self._worst_case()
+        if self.spent + reserve > self.settings.max_cost_usd:
+            self._end(f"Another step could take this run past its model budget of ${self.settings.max_cost_usd:.2f}.")
             return
         if self.read_sensors is not None:
             problem = sensor_problem(self.read_sensors())
@@ -1099,6 +1224,8 @@ class Scout(App):
             return
         prompt = self._prompt(now)
         log.info("step %d | Looking...", mission.steps + 1)
+        self.spent += reserve                     # held until the answer says what it cost; kept if none comes
+        self.reserved = reserve
         self.asked_at = now
         self.thinking = Pending(lambda: self.brain.decide(SYSTEM_PROMPT, prompt, jpeg), inline=self.inline)
         self.phase = "thinking"
@@ -1114,6 +1241,8 @@ class Scout(App):
         if mission.history:
             lines.append("The last steps, oldest first:")
             lines += [f"- {line}" for line in mission.history[-HISTORY_STEPS:]]
+        if mission.just_bumped:
+            lines.append("You just bumped into something, so back (0.1 m) is allowed this step.")
         if mission.retry_note:
             lines.append(f"Your last answer could not be used: {mission.retry_note}. Answer with one JSON object only.")
             mission.retry_note = ""
@@ -1128,12 +1257,14 @@ class Scout(App):
                 self._end("The model took too long to answer, so I'm not moving.")
             return
         self.thinking = None
+        self.calls += 1
         if pending.error is not None:
+            cost = pending.error.cost_usd if isinstance(pending.error, ModelError) else self.reserved
+            self._settle_cost(cost)
             self._model_failed(pending.error, now)
             return
         reply: Reply = pending.result
-        self.spent += reply.cost_usd
-        self.calls += 1
+        self._settle_cost(reply.cost_usd)
         try:
             decision = parse_answer(reply.content)
         except InvalidAnswer as exc:
@@ -1142,6 +1273,18 @@ class Scout(App):
             return
         self._log_step(reply, now, decision)
         self._act(decision, now)
+
+    def _worst_case(self) -> float:
+        """The most the next decision can cost."""
+        own = getattr(self.brain, "worst_case", None)
+        if callable(own):
+            return float(own())
+        return worst_case_decision(self.settings.model, self.settings.fallback_model)
+
+    def _settle_cost(self, cost: float) -> None:
+        """Replace the held-back cost of the call that just ended with what it cost."""
+        self.spent += max(0.0, float(cost)) - self.reserved
+        self.reserved = 0.0
 
     def _log_step(self, reply: Reply, now: float, decision: Decision | None) -> None:
         mission = self.mission
@@ -1179,6 +1322,7 @@ class Scout(App):
         mission = self.mission
         mission.invalid = 0
         mission.steps += 1
+        bumped_last, mission.just_bumped = mission.just_bumped, False
         if decision.action == FOUND:
             self._end("Found it.", found=True, spoken=decision.say)
             return
@@ -1188,6 +1332,12 @@ class Scout(App):
         if decision.say:
             self.voice.say(decision.say)
         move = MOVES[decision.action]
+        if move.meters < 0 and not bumped_last:
+            self._note(f"{decision.action}: not done, backing up is only for right after a bump "
+                       "(the camera can't see behind)")
+            log.info("Not done: %s is only for right after a bump.", decision.action)
+            self._look(now)
+            return
         if move.is_turn and mission.turns_in_row >= MAX_TURNS_IN_A_ROW:
             self._end(f"That would be turn {mission.turns_in_row + 1} in a row with no forward move, "
                       "so I'm ending the mission.")
@@ -1197,14 +1347,16 @@ class Scout(App):
             end_x = pose[0] + move.meters * math.cos(pose[2])
             end_y = pose[1] + move.meters * math.sin(pose[2])
             if math.hypot(end_x, end_y) > LEASH_M:
-                self._note(f"{decision.action}: not done, it would end more than {LEASH_M:.0f} m from the start")
-                log.info("Not done: %s would end more than %.0f m from where the mission began.",
+                self._note(f"{decision.action}: not done, it would end more than {LEASH_M:.1f} m from where "
+                           "the run started")
+                log.info("Not done: %s would end more than %.1f m from where the run started.",
                          decision.action, LEASH_M)
                 self._look(now)
                 return
             if move.meters > 0 and self.read_sensors is not None:
                 readings = self.read_sensors()
                 if readings is not None and readings.get("any_bump"):
+                    mission.just_bumped = True
                     self._note(f"{decision.action}: not done, the bumper is pressed against something")
                     self._look(now)
                     return
@@ -1213,7 +1365,7 @@ class Scout(App):
 
     def _start_move(self, move: Move, label: str, pose: tuple[float, float, float], now: float) -> None:
         self.moving = Moving(move=move, label=label, start=pose, deadline=now + move.timeout_s)
-        self.guard.arm(self.moving.deadline + GUARD_GRACE_S)
+        self.guard.arm(now + move.guard_s)
         self._drive(*move.command())
         self.phase = "moving"
 
@@ -1246,6 +1398,7 @@ class Scout(App):
         self._halt()
         mission = self.mission
         mission.bumps += 1
+        mission.just_bumped = True
         log.warning("Bump: stopped after it %s; backing off 10 cm.", moving.words(done))
         self._note(f"{moving.label}: stopped, the bumper hit something after it {moving.words(done)}; backed off 10 cm")
         if moving.label in FORWARD:
@@ -1295,10 +1448,23 @@ class Scout(App):
         self.robot.stop_base()
 
     def _pose(self) -> tuple[float, float, float]:
+        """The odometry; ``OdometryProblem`` when it is out of date or not a number."""
         if self.poll_telemetry:
             self.robot.get_telemetry()
-        x, y, theta = self.robot.get_odometry()
-        return float(x), float(y), float(theta)
+        else:
+            frame = self.robot.get_latest_telemetry()
+            ts = frame.get("ts") if isinstance(frame, Mapping) else None
+            fresh = isinstance(ts, (int, float)) and math.isfinite(ts) and time.time() - ts <= ODOMETRY_MAX_AGE_S
+            if not fresh:
+                raise OdometryProblem("The robot's odometry is out of date, so I stopped.")
+        try:
+            x, y, theta = self.robot.get_odometry()
+            pose = float(x), float(y), float(theta)
+        except (TypeError, ValueError):
+            raise OdometryProblem("The robot's odometry can't be read, so I stopped.") from None
+        if not all(math.isfinite(v) for v in pose):
+            raise OdometryProblem("The robot's odometry isn't a number, so I stopped.")
+        return pose
 
     def _quietly(self, call: Callable[..., Any], *args: Any) -> None:
         """A sound or the display: nice to have, never a reason to stop."""
@@ -1319,8 +1485,9 @@ class Scout(App):
         else:
             self._quietly(self.robot.display, "STOP")
         log.info("Mission ended: %s%s", why, f" ({detail})" if detail else "")
-        if self.calls:
-            log.info("Model calls this run: %d, about $%.3f.", self.calls, self.spent)
+        if self.calls or self.reserved:
+            log.info("Model calls this run: %d, about $%.3f%s.", self.calls + bool(self.reserved), self.spent,
+                     " (the unanswered one counted at its most)" if self.reserved else "")
         self.voice.say(spoken or why)
         self.ended_by_app = True
         self.phase = "ended"

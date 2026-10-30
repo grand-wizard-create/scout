@@ -11,8 +11,8 @@ shows DONE on its display.
 - The iRobot Create 2, with its USB serial cable.
 - A camera, which it needs. See "Where the camera goes".
 - An OpenRouter key. OpenRouter bills you for each step, a few cents each.
-- The Mac riding on the robot (a 13 or 14 inch laptop fits), or on a table nearby with a long USB
-  extension, the robot kept within the cable's reach.
+- The Mac riding on the robot, strapped down (a 13 or 14 inch laptop fits). Not on a table with a
+  long cable: see "Where the camera goes" for why.
 
 ## How it works
 
@@ -25,7 +25,7 @@ shows DONE on its display.
    |---|---|
    | `forward_short` | drives 0.25 m forward |
    | `forward_long` | drives 0.5 m forward |
-   | `back` | drives 0.2 m backward |
+   | `back` | drives 0.1 m backward, only right after a bump; at any other time it isn't done |
    | `turn_left_30`, `turn_right_30` | turns 30 degrees on the spot |
    | `turn_left_90`, `turn_right_90` | turns 90 degrees on the spot |
    | `found` | stops, plays a tune, shows DONE, and ends |
@@ -45,13 +45,23 @@ Scout asks `anthropic/claude-haiku-5.5` once.
 
 - **Slow and short.** Every drive is 0.12 m/s and every turn 0.6 rad/s (the robot can do 0.5 m/s
   and 4.25 rad/s). Scout refuses to send anything over 0.15 m/s or 0.8 rad/s. No move is longer
-  than 0.5 m.
-- **A leash.** No drive may end more than 3 m from where the mission started, by the wheel
-  odometry. The model is told when a move was refused for that.
-- **Each move has a time limit**: 1.5 times its expected time plus 0.5 s (3.6 s for 0.25 m, 6.75 s
-  for 0.5 m). A separate guard stops the wheels if a move ever runs a second past it.
+  than 0.5 m by the wheel odometry, and no drive runs long enough to go past 0.55 m at its speed,
+  even if the odometry is wrong.
+- **Backing up is blind**, because the camera faces forward and the cliff sensors are on the
+  front half. So `back` is 0.1 m and runs only right after a bump; otherwise Scout doesn't do it
+  and tells the model.
+- **A leash.** No drive may end more than 1.2 m from where the run started, by the wheel
+  odometry. A new `ask` during the run doesn't move that point. The model is told when a move was
+  refused for that.
+- **Each move has a time limit**: 1.5 times its expected time plus 0.5 s, and for a drive at most
+  4.3 s (3.6 s for 0.25 m, 4.3 s for 0.5 m). A separate guard stops the wheels if a move runs past
+  its limit: a turn a second later, a drive before it could reach 0.55 m.
+- **Odometry it can't trust stops it.** Out of date (the robot's process stopped sending it) or not
+  a number: the wheels stop and the mission ends.
 - **Budgets.** A mission ends after 25 steps or 4 minutes. A run ends after 15 minutes. Model
-  spend per run is capped at $2.00 by default.
+  spend per run is capped at $2.00 by default. Before each step Scout holds back the most that step
+  could cost (about $0.08 with the default models), and counts every attempt that may have been
+  charged, so a run never goes past its cap.
 - **No dithering.** A fourth turn in a row with no forward move ends the mission.
 - **Unknown answers stop it.** An answer that isn't one of the nine gets one retry, with the
   robot still. A second one ends the mission: "I couldn't decide, so I'm not moving." A refusal, a
@@ -74,9 +84,9 @@ What Scout does about bumps depends on the engine:
 - **With the engine as it is today (0.3.2), Scout can't read the bumpers.** The robot's sensors
   don't reach an app through the robot's own process. Scout then relies on Safe mode, the low
   speed and the short moves. A forward move into a wall pushes for at most its time limit (up to
-  6.75 s at 0.12 m/s), then Scout stops it and ends the mission because the move fell short. If
+  4.3 s at 0.12 m/s), then Scout stops it and ends the mission because the move fell short. If
   the wheels slip and keep counting, the push lasts as long as the move would have (up to about
-  4 s). The Create 2's bumper is built for that, but it is a push. Also, if the robot is lifted
+  4.2 s). The Create 2's bumper is built for that, but it is a push. Also, if the robot is lifted
   or meets a cliff while it is standing still, the next move switches Safe mode back on; the
   firmware stops it again at once if the drop is still there.
 - **With the engine update that passes the robot's sensors to apps** (`get_sensors()`, branch
@@ -96,8 +106,10 @@ the picture, and a camera close to the floor sees what the robot would hit. The 
 camera, with the Mac strapped on top and the lid upright, also works, but it sees over low
 things.
 
-If the Mac stays on a table, use the webcam on the robot and a long USB extension for the serial
-cable and the camera, and keep the robot within the cable's reach.
+**Ride the Mac on the robot, with no cable to a table.** The Create 2 has no command timeout: if
+the serial cable is pulled out, the robot can't hear the stop, and it keeps the last drive command
+until it hits something or Safe mode stops it at a drop. Strapped on top, the Mac and the robot
+move together and nothing can pull the cable.
 
 ## Setup, once
 
@@ -162,7 +174,8 @@ webcam's number from `monorobot device scan`, for example
 
 In Robot App Store, click Stop (or press Space or Esc): the wheels stop at once and nothing the
 app sends after that moves the robot. In a terminal, press Ctrl+C: the wheels stop and the app
-ends. If anything looks wrong, lift the robot: its wheels drop and Safe mode stops them.
+ends. If anything looks wrong, press Stop first. If the robot still moves (the cable came out,
+say), pick it up: its wheels drop and Safe mode stops them.
 
 ## Settings (optional)
 
@@ -176,18 +189,24 @@ ends. If anything looks wrong, lift the robot: its wheels drop and Safe mode sto
 `effort` is `low`, `medium` or `high`. `max_cost_usd` is at most 20. A bad value is ignored with
 a warning. If the pauses are too long, try `"model": "anthropic/claude-haiku-5.5"`.
 
+`SCOUT_OPENROUTER_URL` is a test hook only, for Scout's own tests: Scout honours it only for a
+loopback `http://` address (a stand-in server on this Mac) and ignores anything else. Robot App
+Store never passes it to an app.
+
 ## Desk checklist (first time on the robot)
 
-1. Clear a 3 m by 3 m area of floor, with no stairs or drops. Take the robot off its charger.
+1. Clear a circle of floor 1.5 m in radius around where the robot starts, with no stairs or drops
+   within 2 m. Why: Scout ends every drive within 1.2 m of the start by the wheel odometry, the
+   robot is 0.34 m wide, and odometry drifts, more on turns. Take the robot off its charger.
 2. Check the battery is charged (Scout refuses below 20%).
-3. Strap the Mac on top (or set it on a table with the extension). Tape the webcam low on the
-   front, facing forward, level. Tape the cables away from the wheels.
+3. Strap the Mac on top: no cable to a table (see "Where the camera goes"). Tape the webcam low
+   on the front, facing forward, level. Tape the cables away from the wheels.
 4. Plug the serial cable into the robot's round port and the Mac. Press the robot's power
    button.
 5. In the window: My robots, Add, Plugged in with USB, `/dev/cu.usbserial-...`, Create 2, Check,
    Save anyway. Cameras: pick the webcam. The preview shows the floor ahead.
 6. Run `ls -l ~/.monorobot/secrets/openrouter.key`: it starts with `-rw-------`.
-7. Put a big, colourful target (the red backpack) on the floor 1.5 m straight ahead.
+7. Put a big, colourful target (the red backpack) on the floor about 1.3 m straight ahead.
 8. `ask find the red backpack`, then Run, hand near Stop. In the log, check in order:
    "Battery N%.", the "Bumpers:" line, "Model anthropic/claude-opus-5.5 at effort low",
    "OpenRouter key works: $X.XX of credit left on it.", "Mission: ...", "step 1 | Looking...",
@@ -199,8 +218,8 @@ a warning. If the pauses are too long, try `"model": "anthropic/claude-haiku-5.5
     "Looking...": the run ends and nothing moves.
 11. Let a mission run to the end. Write down the steps it took, whether it found the target, the
     seconds per step and the cost per step from the step lines.
-12. Then try a 2 m mission, then longer ones, and move the target behind the robot so it has to
-    turn to find it.
+12. Then put the target to the side, then behind the robot, so it has to turn to find it. Keep
+    it within about 1.3 m of the start: Scout won't drive further.
 13. With the sensor update installed only: "Bumpers: readable" at the start. Press the front
     bumper by hand during a forward move: the robot stops and backs off 10 cm.
 
@@ -220,11 +239,12 @@ target. Don't say "autonomous navigation", "mapping", "zero-shot robot control",
 - It is untested on a real Create 2 so far. The tests run on a simulated Create 2 and on a fake
   robot behind the real driver.
 - One picture per step, no map, and only the last three steps remembered. It can miss things
-  behind it or get lost in a big room. A large, colourful target 2 to 3 m away works best.
+  behind it or get lost. A large, colourful target about 1 m away works best.
 - It stops to think every step: a few seconds each (not measured yet). Say "it stops to think"
   up front.
-- Odometry comes from the wheels alone and drifts, more on turns. The 3 m leash is by odometry,
-  not a fence.
+- Odometry comes from the wheels alone and drifts, more on turns. The 1.2 m leash is by
+  odometry, not a fence, so the target has to be close.
+- It can't back up except right after a bump, so in a corner it turns.
 - Without the sensor update it can't feel a bump (see "Safe mode and the bumpers").
 - The camera sees only what is ahead, and a dark or blurry picture makes poor choices.
 - The model is told to say only "a person" about people; a model can still get that wrong.

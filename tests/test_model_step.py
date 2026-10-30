@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from .conftest import FAKE_KEY, HAIKU, OPUS, Scripted, answer_json, completion, scene
+from .conftest import FAKE_KEY, HAIKU, OPUS, Scripted, StandIn, answer_json, completion, scene
 
 # --------------------------------------------------------------------------- the key
 
@@ -382,3 +382,127 @@ def test_the_picture_sent_is_a_real_jpeg_of_the_frame(main, stand_in):
     _client(main, stand_in).decide("s", "t", jpeg)
     url = stand_in.chats()[0].body["messages"][1]["content"][1]["image_url"]["url"]
     assert base64.b64decode(url.split(",", 1)[1]) == jpeg
+
+
+# --------------------------------------------------------------------------- review fixes: the voice, redirects, cost
+
+
+def _recorder(tmp_path: Path) -> tuple[str, Path]:
+    """A stand-in for /usr/bin/say that writes the arguments it got, one per line."""
+    out = tmp_path / "said.txt"
+    program = tmp_path / "say-recorder"
+    program.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{out}'\n")
+    os.chmod(program, 0o700)
+    return str(program), out
+
+
+@pytest.mark.parametrize("text", ["- -f/etc/hosts", "-o/tmp/x.aiff hello", "--input-file=/etc/hosts",
+                                  " - -v Alex hi", "[[inpt PHON]] -r 900 fast"])
+def test_the_voice_never_hands_say_an_option(main, tmp_path, text):
+    program, out = _recorder(tmp_path)
+    voice = main.Voice(enabled=True, program=program)
+    voice.say(text)
+    voice.wait(5.0)
+    args = out.read_text().splitlines()
+    assert args[0] == "--" and len(args) == 2
+    spoken = args[1]
+    assert not spoken.startswith("-") and "/" not in spoken and "[" not in spoken and "=" not in spoken
+
+
+def test_the_voice_says_plain_words_and_nothing_for_dashes(main, tmp_path):
+    program, out = _recorder(tmp_path)
+    voice = main.Voice(enabled=True, program=program)
+    voice.say("- - -")
+    assert not out.exists() and voice.said == []
+    assert main.speakable("A chair, then a door (ahead)!") == "A chair, then a door (ahead)!"
+    assert len(main.speakable("word " * 200)) <= main.SPOKEN_MAX
+
+
+@pytest.fixture
+def elsewhere():
+    server = StandIn()
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("call", ["check", "decide"])
+def test_a_redirect_is_never_followed_so_the_key_goes_nowhere_else(main, stand_in, elsewhere, call):
+    target = elsewhere.url + ("/key" if call == "check" else "/chat/completions")
+    moved = Scripted(302, None, headers={"Location": target})
+    stand_in.key = moved
+    stand_in.script.append(moved)
+    client = _client(main, stand_in)
+    with pytest.raises(main.ModelError, match="redirect"):
+        client.check() if call == "check" else client.decide("s", "t", JPEG)
+    assert elsewhere.seen == []
+    assert len(stand_in.chats()) == (1 if call == "decide" else 0)
+
+
+def test_the_key_header_is_not_one_a_redirect_would_copy(main, stand_in, monkeypatch):
+    sent = []
+    client = _client(main, stand_in)
+
+    class Opener:
+        def open(self, request, timeout):
+            sent.append(request)
+            raise main.urllib.error.URLError("stop here")
+
+    client._opener = Opener()
+    with pytest.raises(main.ModelError):
+        client.check()
+    (request,) = sent
+    assert request.unredirected_hdrs.get("Authorization") == f"Bearer {FAKE_KEY}"
+    assert "Authorization" not in request.headers
+
+
+def test_the_request_asks_for_the_cost(main, stand_in):
+    stand_in.answer("found")
+    _client(main, stand_in).decide("s", "t", JPEG)
+    assert stand_in.chats()[0].body["usage"] == {"include": True}
+
+
+def test_a_timed_out_attempt_is_counted_at_its_most_with_the_fallback_that_answered(main, stand_in):
+    stand_in.script.append(Scripted(200, completion(answer_json("back")), delay_s=2.0))
+    stand_in.script.append(Scripted(200, completion(answer_json("found"), model=HAIKU, cost=0.001)))
+    reply = _client(main, stand_in, timeout_s=0.3).decide("s", "t", JPEG)
+    assert reply.cost_usd == pytest.approx(main.worst_case_attempt([OPUS, HAIKU]) + 0.001)
+
+
+def test_two_failed_attempts_are_both_counted(main, stand_in):
+    stand_in.script += [Scripted(503, {"error": {"message": "down", "code": 503}})] * 2
+    with pytest.raises(main.ModelError) as raised:
+        _client(main, stand_in).decide("s", "t", JPEG)
+    assert raised.value.cost_usd == pytest.approx(main.worst_case_attempt([OPUS, HAIKU])
+                                                  + main.worst_case_attempt([HAIKU]))
+
+
+def test_a_refused_key_costs_nothing(main, stand_in):
+    stand_in.script.append(Scripted(401, {"error": {"message": "bad key", "code": 401}}))
+    with pytest.raises(main.ModelError) as raised:
+        _client(main, stand_in).decide("s", "t", JPEG)
+    assert raised.value.cost_usd == 0.0
+
+
+def test_an_answer_without_its_cost_counts_at_its_most(main, stand_in):
+    stand_in.script.append(Scripted(200, completion(answer_json("found"), cost=None, tokens=(0, 0))))
+    assert _client(main, stand_in).decide("s", "t", JPEG).cost_usd == pytest.approx(main.worst_case_attempt([OPUS]))
+
+
+def test_the_worst_case_of_a_decision(main):
+    opus = (4000 * 4.0 + 3000 * 20.0) / 1e6
+    haiku = (4000 * 0.10 + 3000 * 0.50) / 1e6
+    assert main.worst_case_decision(OPUS, HAIKU) == pytest.approx(opus + haiku)
+    assert main.worst_case_decision(OPUS, OPUS) == pytest.approx(opus)
+
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1@example.invalid/api/v1", "http://localhost.example.invalid/api/v1",
+    "http://127.0.0.1.example.invalid/api/v1", "https://127.0.0.1:9/api/v1", "ftp://127.0.0.1/api/v1",
+    "http://10.0.0.5/api/v1",
+])
+def test_the_test_hook_counts_for_loopback_http_alone(main, monkeypatch, url):
+    monkeypatch.setattr(main, "OPENROUTER_BASE", "https://openrouter.ai/api/v1")
+    monkeypatch.setenv(main.BASE_URL_ENV, url)
+    assert main.base_url() == "https://openrouter.ai/api/v1"

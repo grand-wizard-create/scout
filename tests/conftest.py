@@ -191,6 +191,8 @@ class FakeCreate2:
         self.cliffs = cliffs
         self.battery = battery
         self.slip = slip
+        self.odometry_counts = True     # False: the robot moves but its odometry doesn't (a stuck encoder)
+        self.telemetry_age = 0.0        # how old each telemetry frame says it is (a driver that stopped publishing)
         self.devices = {"front_cam": camera or FakeCamera()}
         self.x = self.y = self.theta = 0.0          # where the robot is
         self.ox = self.oy = self.otheta = 0.0       # odometry's dead reckoning
@@ -228,11 +230,12 @@ class FakeCreate2:
             moved = not self._blocked(nx, ny)
             if moved:
                 self.x, self.y = nx, ny
-            if moved or self.slip:
+            if (moved or self.slip) and self.odometry_counts:
                 self.ox += self.vx * h * math.cos(self.otheta)
                 self.oy += self.vx * h * math.sin(self.otheta)
             self.theta += self.vyaw * h
-            self.otheta += self.vyaw * h
+            if self.odometry_counts:
+                self.otheta += self.vyaw * h
             if any(c.hits(self.x, self.y, 0.05) for c in self.cliffs):
                 self.cliff = True
                 self.mode = 1                         # Safe mode's own stop: Passive, wheels off
@@ -298,8 +301,9 @@ class FakeCreate2:
         return self._frame()
 
     def _frame(self) -> dict[str, Any]:
-        return {"robot": "irobot_create2", "joints": [], "pose": [self.ox, self.oy, 0.0, 0.0, 0.0, 0.0, 1.0],
-                "battery_pct": self.battery, "is_moving": self.moving()}
+        return {"ts": time.time() - self.telemetry_age, "robot": "irobot_create2", "joints": [],
+                "pose": [self.ox, self.oy, 0.0, 0.0, 0.0, 0.0, 1.0], "battery_pct": self.battery,
+                "is_moving": self.moving()}
 
     def beep(self) -> None:
         self._call("beep")
@@ -461,6 +465,7 @@ class Scripted:
     status: int = 200
     body: Any = None
     delay_s: float = 0.0
+    headers: dict[str, str] = field(default_factory=dict)
     when: Callable[[dict[str, Any]], Any] | None = None     # builds the body from the request's
 
 
@@ -515,9 +520,11 @@ class StandIn:
         if item.delay_s and self.closing.wait(item.delay_s):
             return
         payload = item.when(body) if item.when is not None else item.body
-        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        data = payload if isinstance(payload, bytes) else b"" if payload is None else json.dumps(payload).encode()
         try:
             handler.send_response(item.status)
+            for name, value in item.headers.items():
+                handler.send_header(name, value)
             handler.send_header("Content-Type", "application/json")
             handler.send_header("Content-Length", str(len(data)))
             handler.end_headers()
