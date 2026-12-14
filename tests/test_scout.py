@@ -212,7 +212,7 @@ def test_typed_stop_during_a_move_stops_the_wheels_at_once(main, caplog):
     with caplog.at_level("INFO", logger="scout"):
         run_ticks(app, clock, TICKS, each=each)
     assert len(_drives(robot)) == 1 and not robot.moving() and len(brain.asked) == 1
-    assert robot.x < 0.5 and _ended(caplog) == f"Mission ended: {TYPED_STOP}"
+    assert robot.x < 0.5 and _ended(caplog) == f"Run ended: {TYPED_STOP}"   # the whole run, not just the mission
 
 
 def test_empty_typed_words_are_ignored(main):

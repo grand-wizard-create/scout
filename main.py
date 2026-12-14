@@ -1105,7 +1105,7 @@ class Scout(App):
             if not text:
                 continue
             if is_stop(text):
-                self._end("You typed stop. Scout does one mission per run, so the run is over.")
+                self._end("You typed stop. Scout does one mission per run, so the run is over.", whole_run=True)
                 return
             self.pending = text
             if self.mission is not None:
@@ -1422,7 +1422,8 @@ class Scout(App):
         except Exception as exc:  # noqa: BLE001
             log.debug("%s failed: %s", getattr(call, "__name__", "call"), exc)
 
-    def _end(self, why: str, *, found: bool = False, spoken: str = "", detail: str = "") -> None:
+    def _end(self, why: str, *, found: bool = False, spoken: str = "", detail: str = "",
+             whole_run: bool = False) -> None:
         """Stop the robot, say why, and end the run."""
         self._halt()
         self.thinking = None
@@ -1431,7 +1432,8 @@ class Scout(App):
             self._quietly(self.robot.display, "DONE")
         else:
             self._quietly(self.robot.display, "STOP")
-        what = "Run" if getattr(self, "mission", None) is None else "Mission"     # nothing typed yet: no mission
+        # Nothing typed yet means no mission. A typed stop ends the whole run, so say "Run" then too.
+        what = "Run" if whole_run or getattr(self, "mission", None) is None else "Mission"
         log.info("%s ended: %s%s", what, why, f" ({detail})" if detail else "")
         if self.calls or self.reserved:
             log.info("Model calls this run: %d, about $%.3f%s.", self.calls + bool(self.reserved), self.spent,
