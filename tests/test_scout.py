@@ -70,7 +70,7 @@ def _drives(robot):
 
 
 def _ended(caplog) -> str:
-    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Mission ended:")]
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith(("Mission ended:", "Run ended:"))]
     assert len(lines) == 1, lines
     return lines[0]
 
@@ -174,7 +174,7 @@ def test_typed_stop_while_waiting_ends_the_run_and_moves_nothing(main, caplog):
     with caplog.at_level("INFO", logger="scout"):
         _run(app, clock, n=100)
     assert _drives(robot) == [] and brain.asked == [] and app.phase == "ended"
-    assert _ended(caplog) == "Mission ended: You typed stop."
+    assert _ended(caplog) == "Run ended: You typed stop."            # no mission was under way
 
 
 def test_typed_stop_during_a_move_stops_the_wheels_at_once(main, caplog):
@@ -196,6 +196,36 @@ def test_empty_typed_words_are_ignored(main):
     app, robot, brain, clock = _setup(main, [], mission="   ")
     _run(app, clock, n=100)
     assert app.phase == "waiting" and brain.asked == []
+
+
+def test_empty_typed_words_after_a_mission_do_not_wipe_it(main):
+    ask(main, "find the red backpack")
+    app, robot, brain, clock = _setup(main, ["found"], mission="   ")
+    _run(app, clock)
+    assert len(brain.asked) == 1 and "Mission: find the red backpack" in brain.asked[0][1]
+
+
+def test_nothing_happens_after_the_run_ends(main):
+    app, robot, brain, clock = _setup(main, ["found"])
+    _run(app, clock)
+    assert app.phase == "ended"
+    calls, asked = len(robot.calls), len(brain.asked)
+    ask(main, "find the blue chair")
+    ask(main, "stop")
+    for _ in range(50):
+        clock.advance(0.05)
+        app.loop()
+    assert len(robot.calls) == calls and len(brain.asked) == asked and app.phase == "ended"
+
+
+def test_the_inbox_is_made_before_the_key_check(main):
+    """In a terminal, a request.txt saved while Scout checks the key over the network still counts."""
+    app, robot, brain, clock = _setup(main, [], mission="")
+    seen = []
+    check = brain.check
+    brain.check = lambda: (seen.append(hasattr(app, "messages")), check())[1]
+    app.setup()
+    assert seen == [True]
 
 
 def test_in_a_terminal_each_save_of_request_txt_is_a_mission(main, monkeypatch, caplog):

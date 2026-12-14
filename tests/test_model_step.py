@@ -33,6 +33,28 @@ def test_without_the_slot_named_an_exported_variable_alone_is_not_used(main, mon
         main.read_key()
 
 
+def test_python_main_py_with_the_key_exported_says_to_use_monorobot_start(main, monkeypatch):
+    """python main.py doesn't fill the slot, so "export the key" would send the person in a circle."""
+    monkeypatch.chdir(APP_DIR)
+    monkeypatch.setenv(main.KEY_ENV, FAKE_KEY)
+    with pytest.raises(main.KeyProblem) as raised:
+        main.read_key()
+    message = str(raised.value)
+    assert "monorobot start scout" in message and FAKE_KEY not in message
+
+
+def test_the_data_folder_is_data_in_the_apps_folder_from_a_terminal(main, monkeypatch, tmp_path):
+    """No MONOROBOT_APP_DATA (monorobot start, which runs the app from its folder): settings.json and
+    request.txt are both in data/."""
+    monkeypatch.delenv("MONOROBOT_APP_DATA")
+    monkeypatch.delenv("MONOROBOT_RUN_INPUT")
+    monkeypatch.chdir(tmp_path)
+    from monorobot.sdk.inbox import Inbox
+
+    assert main.data_dir() == Path("data")
+    assert Inbox()._request_file == main.data_dir() / "request.txt"
+
+
 def test_no_key_in_a_terminal_says_to_export_it(main, monkeypatch):
     monkeypatch.chdir(APP_DIR)                         # where monorobot start runs the app
     with pytest.raises(main.KeyProblem) as raised:

@@ -37,6 +37,9 @@ robot.** See "What was tested".
 4. Scout drives at 0.12 m/s or turns at 0.6 rad/s, measuring the move with the wheel encoders,
    stops, waits half a second, and goes back to step 1.
 
+One mission per run: when a mission ends, for any reason, the run ends. Click Run again for the
+next one. A mission typed while one is under way replaces it after the step under way.
+
 The model never sends a speed, a distance or an angle: it picks a name from the list. Scout
 says what the model sees in the log, speaks the model's short sentence through the Mac's voice,
 and beeps on the robot at each step.
@@ -51,8 +54,8 @@ Before each step Scout holds back the most that step could cost: a full prompt a
 fails. Opus is priced at OpenRouter's list as of 2026-10-30 ($4 and $20 per million tokens in and
 out; the engine's own price table has no Opus, so check the live price), Haiku at the engine's
 table ($0.10 and $0.50). That is **at most about $0.08 per step**. Each run has a model budget of
-**$2.00** by default (`max_cost_usd`), so at that worst case a run covers at least 25 steps, one
-whole mission.
+**$2.00** by default (`max_cost_usd`), so at that worst case a run covers at least 25 model calls:
+about 25 steps, one whole mission (an answer Scout can't use costs a second call).
 
 What a step really costs is likely much less, but it has **not been measured**: the step lines in
 the log show OpenRouter's own figure once Scout runs for real. Give the key a credit limit.
@@ -85,8 +88,8 @@ the log show OpenRouter's own figure once Scout runs for real. Give the key a cr
 - **Blocked means stop.** A move that ends by its time limit with less than half of its way done
   ends the mission: something is in the way, or the robot's own safety stop fired.
 - **Battery.** Scout won't start below 20%.
-- **Stop** in the window, or Ctrl+C in a terminal, stops the wheels at once. Typing `stop` does too,
-  and ends the run.
+- **Stop** in the window, or Ctrl+C in a terminal, stops the wheels at once. Typing `stop` stops
+  the wheels and ends the run, like any other end of a mission.
 
 ## Safe mode and the bumpers
 
@@ -151,8 +154,9 @@ monorobot start scout
 ```
 
 `monorobot start` gives the exported key to Scout's "model" slot. When the log says "Waiting for a
-mission", write the mission into `request.txt` in the app's data folder (the log says where); each
-save is one mission. A `request.txt` already there when Scout starts is not read.
+mission", save a mission in `request.txt` in the app's data folder (the log says where).
+Saving it again during the mission replaces the mission. A `request.txt` already there when Scout
+starts is not read.
 
 `robot.yaml` opens camera 0 as `front_cam`, which is often the Mac's own. To pick the webcam, give
 its number from `monorobot device scan` in a run settings file, for example `create2.yaml`, and
@@ -173,13 +177,16 @@ Don't edit the app's own `robot.yaml`: an update replaces it.
 
 In Robot App Store, click Stop (or press Space or Esc): the wheels stop at once and nothing the
 app sends after that moves the robot. In a terminal, press Ctrl+C: the wheels stop and the app
-ends. Typing `stop` stops the wheels and ends the run too. If anything looks wrong,
-press Stop first. If the robot still moves (the cable came out, say), pick it up: its wheels drop
-and Safe mode stops them.
+ends. Typing `stop` stops the wheels and ends the run, like any other end of a mission. If
+anything looks wrong, press Stop first. If the robot still moves (the cable came out, say), pick
+it up: its wheels drop and Safe mode stops them.
 
 ## Settings (optional)
 
-`settings.json` in the app's data folder, every key optional:
+`settings.json` in the app's data folder, every key optional. In Robot App Store that is
+`~/.monorobot/data/scout/settings.json`. From a terminal it is `data/settings.json` in the app's
+folder (the "Waiting for a mission" line shows the folder), and an update replaces it. The two are
+separate.
 
 ```json
 {"model": "anthropic/claude-opus-5.5", "fallback_model": "anthropic/claude-haiku-5.5",
@@ -210,9 +217,9 @@ Store never passes it to an app.
 6. Settings, API keys: your OpenRouter key is picked for Scout's "model" slot.
 7. Put a big, colourful target (the red backpack) on the floor about 1.3 m straight ahead.
 8. Run, hand near Stop. In the log, check in order: "Battery N%.", "Bumpers: readable",
-   "Model anthropic/claude-opus-5.5 at effort low", "OpenRouter key works: $X.XX of credit left
-   on it.", "Waiting for a mission". Type `find the red backpack`, then check "Mission: ...",
-   "step 1 | Looking...", then a step line, a beep and one short move.
+   "Model anthropic/claude-opus-5.5 at effort low", "OpenRouter key works..." (if it says no credit
+   limit is set, stop and set one first), "Waiting for a mission". Type `find the red backpack`,
+   then check "Mission: ...", "step 1 | Looking...", then a step line, a beep and one short move.
 9. Check one move with a tape measure: after `forward_short` the log says "drove 0.25 m" and the
    robot moved about 25 cm; after a 90 degree turn it faces about 90 degrees away. Note any
    difference.

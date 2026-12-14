@@ -288,6 +288,10 @@ def read_key() -> str:
     try:
         key = api_key(KEY_SLOT)
     except MissingApiKey as exc:
+        if os.environ.get(KEY_ENV, "").strip() and os.environ.get("MONOROBOT_API_KEYS") is None:
+            # Run with python main.py: the key is exported, but nothing put it in Scout's slot.
+            raise KeyProblem("Start Scout with: monorobot start scout. It gives the exported OPENROUTER_API_KEY "
+                             "to Scout; python main.py doesn't.") from None
         raise KeyProblem(f"Scout needs an OpenRouter key to drive. {exc}") from None
     if len(key) > 512 or any(ch.isspace() or not ch.isprintable() for ch in key):
         raise KeyProblem("The OpenRouter key doesn't look like a key (spaces, more than one line, or too long).")
@@ -988,6 +992,7 @@ class Scout(App):
 
     def setup(self) -> None:
         install_redaction()
+        self.messages = self.make_inbox()         # first, so a request.txt saved during setup still counts
         if self.config.robot.type not in ROBOT_TYPES:
             self._refuse("Scout runs on the iRobot Create 2.")
         check_moves()
@@ -1038,7 +1043,6 @@ class Scout(App):
         except ModelError as exc:
             self._refuse(f"OpenRouter key check failed: {exc}.")
 
-        self.messages = self.make_inbox()
         now = self.clock()
         self.run_started = now
         self.pending: str | None = self.settings.mission or None
@@ -1427,7 +1431,8 @@ class Scout(App):
             self._quietly(self.robot.display, "DONE")
         else:
             self._quietly(self.robot.display, "STOP")
-        log.info("Mission ended: %s%s", why, f" ({detail})" if detail else "")
+        what = "Run" if getattr(self, "mission", None) is None else "Mission"     # nothing typed yet: no mission
+        log.info("%s ended: %s%s", what, why, f" ({detail})" if detail else "")
         if self.calls or self.reserved:
             log.info("Model calls this run: %d, about $%.3f%s.", self.calls + bool(self.reserved), self.spent,
                      " (the unanswered one counted at its most)" if self.reserved else "")
