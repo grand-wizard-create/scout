@@ -1,7 +1,7 @@
 """The key, the settings, the picture, and the OpenRouter client against a stand-in on loopback.
 
-No real model is called and no real key is read: the key is ``FAKE_KEY``, and every request goes
-to ``StandIn`` on 127.0.0.1.
+No real model is called and no real key is read: the key is ``FAKE_KEY``, given through the ``model`` slot as
+the engine gives it, and every request goes to ``StandIn`` on 127.0.0.1.
 """
 
 from __future__ import annotations
@@ -15,80 +15,52 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from .conftest import FAKE_KEY, HAIKU, OPUS, Scripted, StandIn, answer_json, completion, scene
+from .conftest import APP_DIR, FAKE_KEY, HAIKU, OPUS, Scripted, StandIn, answer_json, completion, give_key, scene
 
 # --------------------------------------------------------------------------- the key
 
 
-def _key_file(main, text: str = FAKE_KEY, mode: int = 0o600) -> Path:
-    path = main.key_file()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path.write_text(text + "\n")
-    os.chmod(path, mode)
-    return path
+def test_the_key_comes_from_the_model_slot(main, monkeypatch):
+    give_key(monkeypatch, f"  {FAKE_KEY}\n")
+    assert main.read_key() == FAKE_KEY
 
 
-def test_the_environment_variable_comes_first(main):
-    assert main.read_key(env={main.KEY_ENV: f"  {FAKE_KEY}\n"}) == FAKE_KEY
+def test_without_the_slot_named_an_exported_variable_alone_is_not_used(main, monkeypatch):
+    """Only a run that fills the slot (Robot App Store, or monorobot start) gives the key: a plain variable doesn't."""
+    monkeypatch.setenv(main.KEY_ENV, FAKE_KEY)
+    monkeypatch.setenv("MONOROBOT_API_KEYS", "{}")
+    with pytest.raises(main.KeyProblem):
+        main.read_key()
 
 
-def test_the_environment_variable_means_the_file_is_never_opened(main, monkeypatch):
-    opened: list[str] = []
-    real_open = os.open
-    monkeypatch.setattr(os, "open", lambda path, *a, **k: opened.append(str(path)) or real_open(path, *a, **k))
-    main.read_key(env={main.KEY_ENV: FAKE_KEY})
-    assert opened == []
-
-
-@pytest.mark.parametrize("mode", [0o600, 0o400])
-def test_a_key_file_only_its_owner_can_read_is_used(main, mode):
-    _key_file(main, mode=mode)
-    assert main.read_key(env={}) == FAKE_KEY
-
-
-@pytest.mark.parametrize("mode", [0o644, 0o640, 0o604, 0o660])
-def test_a_key_file_others_can_read_is_refused_with_the_fix(main, mode):
-    path = _key_file(main, mode=mode)
+def test_no_key_in_a_terminal_says_to_export_it(main, monkeypatch):
+    monkeypatch.chdir(APP_DIR)                         # where monorobot start runs the app
     with pytest.raises(main.KeyProblem) as raised:
-        main.read_key(env={})
+        main.read_key()
     message = str(raised.value)
-    assert "chmod 600" in message and str(path.name) in message
-    assert FAKE_KEY not in message and "sk-or-" not in message
+    assert "needs an OpenRouter key" in message and "Export OPENROUTER_API_KEY" in message
 
 
-def test_a_key_file_of_another_user_is_refused(main, monkeypatch):
-    _key_file(main)
-    monkeypatch.setattr(os, "getuid", lambda: os.geteuid() + 1)
-    with pytest.raises(main.KeyProblem, match="another user"):
-        main.read_key(env={})
-
-
-def test_a_link_in_place_of_the_key_file_is_refused(main, tmp_path):
-    real = tmp_path / "elsewhere.key"
-    real.write_text(FAKE_KEY)
-    os.chmod(real, 0o600)
-    main.key_file().parent.mkdir(parents=True, exist_ok=True)
-    main.key_file().symlink_to(real)
-    with pytest.raises(main.KeyProblem, match="not a link"):
-        main.read_key(env={})
-
-
-def test_no_key_says_how_to_add_one(main):
+def test_no_key_under_robot_app_store_says_where_to_add_one(main, monkeypatch):
+    monkeypatch.chdir(APP_DIR)
+    monkeypatch.setenv("MONOROBOT_SERVE_REPORT", "/nowhere/report.json")
+    monkeypatch.setenv("MONOROBOT_API_KEYS", "{}")
     with pytest.raises(main.KeyProblem) as raised:
-        main.read_key(env={})
-    assert main.KEY_ENV in str(raised.value) and "README" in str(raised.value)
+        main.read_key()
+    assert "Robot App Store, Settings, API keys" in str(raised.value)
 
 
-@pytest.mark.parametrize("text", ["", "   ", "two words", "line\nline"])
-def test_an_empty_or_odd_key_file_is_refused_without_showing_it(main, text):
-    _key_file(main, text)
+@pytest.mark.parametrize("text", ["made-up key with spaces", "x" * 600])
+def test_an_odd_key_is_refused_without_showing_it(main, monkeypatch, text):
+    give_key(monkeypatch, text)
     with pytest.raises(main.KeyProblem) as raised:
-        main.read_key(env={})
-    assert "two" not in str(raised.value) and "line\n" not in str(raised.value)
+        main.read_key()
+    assert "made-up" not in str(raised.value) and "xxx" not in str(raised.value)
 
 
-def test_the_key_file_lives_under_monorobot_home(main, tmp_path):
-    assert main.key_file() == tmp_path / "monorobot-home" / "secrets" / "openrouter.key"
+def test_typed_stop_is_a_stop(main):
+    assert all(main.is_stop(t) for t in ("stop", " STOP ", "Stop.", "stop!"))
+    assert not any(main.is_stop(t) for t in ("stop at the door", "don't stop", "", "stopping"))
 
 
 def test_logs_never_show_a_key(main, caplog):
@@ -104,7 +76,7 @@ def test_the_client_never_shows_its_key(main, stand_in):
     assert FAKE_KEY not in repr(client) and FAKE_KEY not in str(vars(client).get("model"))
 
 
-# --------------------------------------------------------------------------- settings and the request file
+# --------------------------------------------------------------------------- settings
 
 
 def test_settings_default_without_a_file(main, tmp_path):
@@ -131,19 +103,6 @@ def test_broken_settings_fall_back_to_the_defaults(main, tmp_path):
     path.write_text("{not json")
     settings, warnings = main.load_settings(path)
     assert settings.model == OPUS and "not valid JSON" in warnings[0]
-
-
-def test_the_request_file_gives_a_new_mission_on_each_change(main, tmp_path):
-    path = tmp_path / "request.txt"
-    requests = main.RequestFile(path)
-    assert requests.read() == "" and requests.changed(0.0) is None
-    path.write_text("find the red backpack\n")
-    assert requests.changed(1.0) == "find the red backpack"
-    assert requests.changed(2.0) is None
-    path.write_text("find the blue chair, please\n")
-    os.utime(path, ns=(1, 10**18))
-    assert requests.changed(2.1) is None              # twice a second at most
-    assert requests.changed(3.0) == "find the blue chair, please"
 
 
 def test_a_mission_is_one_printable_line_of_200_characters_at_most(main):

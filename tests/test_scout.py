@@ -41,6 +41,7 @@ from .conftest import (
     copy_app,
     engine_has_sensors,
     fake_create2_tty,
+    give_key,
     make_app,
     run_ticks,
     sandbox_env,
@@ -123,14 +124,15 @@ def test_no_camera_refuses_to_start(main):
 def test_no_key_refuses_to_start_and_says_how_to_fix_it(main):
     app, robot, _, clock = _setup(main, [])
     app.brain = None
-    with pytest.raises(main.ScoutCannotStart, match="No OpenRouter key"):
+    with pytest.raises(main.ScoutCannotStart, match="needs an OpenRouter key") as raised:
         app.setup()
+    assert "OPENROUTER_API_KEY" in str(raised.value)
     assert _drives(robot) == []
 
 
 def test_a_bad_key_refuses_to_start(main, monkeypatch, stand_in):
     monkeypatch.setattr(main, "OPENROUTER_BASE", stand_in.url)
-    monkeypatch.setenv(main.KEY_ENV, FAKE_KEY)
+    give_key(monkeypatch)
     stand_in.key = Scripted(401, {"error": {"message": "No auth credentials found", "code": 401}})
     app, robot, _, clock = _setup(main, [])
     app.brain = None
@@ -144,7 +146,7 @@ def test_without_a_mission_it_waits_and_moves_nothing(main, caplog):
     with caplog.at_level("INFO", logger="scout"):
         _run(app, clock, n=20 * 40)
     assert _drives(robot) == [] and brain.asked == [] and app.phase == "waiting"
-    assert "Waiting for a mission" in caplog.text
+    assert "Waiting for a mission: type one" in caplog.text
 
 
 def test_an_ask_while_waiting_starts_the_mission(main):
@@ -165,6 +167,58 @@ def test_the_mission_can_come_from_the_settings(main):
     app, robot, brain, clock = _setup(main, ["found"], mission="")
     _run(app, clock)
     assert "Mission: find the green ball" in brain.asked[0][1]
+
+
+def test_typed_stop_while_waiting_ends_the_run_and_moves_nothing(main, caplog):
+    app, robot, brain, clock = _setup(main, [], mission="stop")
+    with caplog.at_level("INFO", logger="scout"):
+        _run(app, clock, n=100)
+    assert _drives(robot) == [] and brain.asked == [] and app.phase == "ended"
+    assert _ended(caplog) == "Mission ended: You typed stop."
+
+
+def test_typed_stop_during_a_move_stops_the_wheels_at_once(main, caplog):
+    app, robot, brain, clock = _setup(main, ["forward_long", "forward_long"])
+    typed = []
+
+    def each(app):
+        still_while_thinking(app)
+        if app.phase == "moving" and not typed:
+            typed.append(ask(main, "Stop."))
+
+    with caplog.at_level("INFO", logger="scout"):
+        run_ticks(app, clock, TICKS, each=each)
+    assert len(_drives(robot)) == 1 and not robot.moving() and len(brain.asked) == 1
+    assert robot.x < 0.5 and _ended(caplog) == "Mission ended: You typed stop."
+
+
+def test_empty_typed_words_are_ignored(main):
+    app, robot, brain, clock = _setup(main, [], mission="   ")
+    _run(app, clock, n=100)
+    assert app.phase == "waiting" and brain.asked == []
+
+
+def test_in_a_terminal_each_save_of_request_txt_is_a_mission(main, monkeypatch, caplog):
+    """No run input file (a terminal run): the SDK's inbox watches request.txt in the data folder. One that is
+    already there at the start is not read."""
+    monkeypatch.delenv("MONOROBOT_RUN_INPUT")
+    request = main.data_dir() / "request.txt"
+    request.parent.mkdir(parents=True, exist_ok=True)
+    request.write_text("find the old thing\n")
+    app, robot, brain, clock = _setup(main, ["found"], mission="")
+    saved = []
+
+    def each(app):
+        still_while_thinking(app)
+        if app.tick == 5 and not saved:
+            request.write_text("find the blue chair\n")
+            saved.append(1)
+        time.sleep(0.002)                   # the inbox waits for a save to settle, in real time
+
+    with caplog.at_level("INFO", logger="scout"):
+        run_ticks(app, clock, TICKS, each=each)
+    assert len(brain.asked) == 1 and "Mission: find the blue chair" in brain.asked[0][1]
+    assert "Waiting for a mission: save one in" in caplog.text and "request.txt" in caplog.text
 
 
 # --------------------------------------------------------------------------- the moves
@@ -717,8 +771,8 @@ def test_ctrl_c_during_a_move_stops_the_wheels_on_the_way_out(main):
 
 
 def test_the_real_model_client_end_to_end_against_the_stand_in(main, monkeypatch, stand_in, caplog):
-    """The app's own OpenRouter client with its key from the environment, on the stand-in: three steps."""
-    monkeypatch.setenv(main.KEY_ENV, FAKE_KEY)
+    """The app's own OpenRouter client with its key from the model slot, on the stand-in: three steps."""
+    give_key(monkeypatch)
     monkeypatch.setattr(main, "OPENROUTER_BASE", stand_in.url)
     stand_in.answer("turn_left_30")
     stand_in.script.append(Scripted(when=lambda body: completion(answer_json("forward_short"), model=HAIKU)))
@@ -806,8 +860,9 @@ def _run_real(app, timeout_s: float = 40.0):
 
 def _start(tmp_path, tty, stand_in, *, watch_stdin=False):
     """``monorobot start`` on a copy of the app: the real Create 2 adapter in its own driver process on ``tty``,
-    a synthetic camera, the model on the stand-in. Nothing real is opened: the interlock is off for this process
-    only, with the robot's port named explicitly and only test cameras allowed."""
+    a synthetic camera, the model on the stand-in, the key exported as in a terminal. Nothing real is opened: the
+    interlock is off for this process only, with the robot's port named explicitly and only test cameras allowed.
+    Once the app says it is waiting, the mission is saved in ``request.txt``, as a terminal user does."""
     copy = copy_app(tmp_path, "start")
     data = yaml.safe_load((copy / "robot.yaml").read_text())
     data["devices"][0]["kwargs"] = {"device_index": 0, "resolution": [640, 480]}
@@ -816,7 +871,6 @@ def _start(tmp_path, tty, stand_in, *, watch_stdin=False):
     binding.write_text(yaml.safe_dump({"robots": {"irobot_create2": {"kwargs": {"port": tty}}}}))
     app_data = tmp_path / "start" / "data"
     app_data.mkdir()
-    (app_data / "request.txt").write_text("find the red backpack\n")
     (app_data / "settings.json").write_text(json.dumps({"speak": False}))
     env = sandbox_env(tmp_path, MONOROBOT_APP_DATA=str(app_data), OPENROUTER_API_KEY=FAKE_KEY,
                       SCOUT_OPENROUTER_URL=stand_in.url, MONOROBOT_FAKE_CAMERAS="1")
@@ -827,7 +881,10 @@ def _start(tmp_path, tty, stand_in, *, watch_stdin=False):
         argv.append("--watch-stdin")
     proc = subprocess.Popen(argv, cwd=copy, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
-    return proc, LineReader(proc)
+    lines = LineReader(proc)
+    if lines.wait_for("Waiting for a mission", 60):
+        (app_data / "request.txt").write_text("find the red backpack\n")
+    return proc, lines
 
 
 @pytest.mark.slow
@@ -847,6 +904,8 @@ def test_monorobot_start_runs_a_mission_on_the_whole_stack(main, tmp_path, stand
         drives, display = firmware.drives, firmware.display
     assert code == 0, text
     assert "Mission ended: Found it." in text and "OpenRouter key works" in text
+    assert "key for model: OPENROUTER_API_KEY" in text and "Bumpers: readable" in text
+    assert "save one in" in text and "request.txt" in text
     assert moving == [(70, -70), (120, 120)] and drives[-1][1:] == (0, 0) and display.strip() == "DONE"
     assert len(stand_in.chats()) == 3 and FAKE_KEY not in text
     image = stand_in.chats()[0].body["messages"][1]["content"][1]["image_url"]["url"]
@@ -926,7 +985,17 @@ def test_built_package_holds_only_the_app(tmp_path):
     assert not any(n.startswith("tests") or n.endswith(".key") for n in names)
     assert b"sk-or-v1-" not in packed
     assert manifest["name"] == "scout" and manifest["version"] == "0.1.0"
-    assert "irobot_create2" in json.dumps(manifest)
+    assert manifest["compat"]["robots"] == ["irobot_create2"]
+    assert manifest["inputs"] == ["text"]
+    (slot,) = manifest["api_keys"]
+    assert slot["name"] == "model" and slot["providers"] == ["openrouter"] and slot["required"] is True
+    assert 0 < len(slot["description"]) <= 120
+    assert manifest["description"].endswith("Preview: tested only with a stand-in model and a simulated Create 2, "
+                                            "not yet run on a real robot.")
+    assert manifest["whats_new"] == "First version." and manifest["permissions"]["network"] is True
+    (camera,) = manifest["cameras"]
+    assert camera["name"] == "front_cam" and camera["required"] is True
+    assert "low on the Create 2" in camera["description"]
 
 
 def _words(path: Path) -> str:
@@ -940,27 +1009,52 @@ def test_no_em_dashes_and_no_uv_lock():
         assert chr(0x2014) not in _words(path), path
 
 
-def test_the_readme_has_the_key_line_the_ask_helper_and_the_checklist():
+def test_the_readme_is_current():
     readme = _words(APP_DIR / "README.md")
-    assert "read -rs" in readme and "~/.monorobot/secrets/openrouter.key" in readme and "umask 077" in readme
-    assert "ask()" in readme and "~/.monorobot/data/scout/request.txt" in readme
+    assert "Settings, API keys" in readme and "--binding" in readme and "monorobot start scout" in readme
+    assert "## What was tested" in readme and "2026-12-14" in readme and "not yet run on a real" in readme
+    for gone in ("~/.monorobot/secrets", "read -rs", "ask()", "zshrc", "can't pass a sentence", "0.3.2",
+                 "feat/create2-sensors", "~/.monorobot/apps/scout/robot.yaml"):
+        assert gone not in readme, gone
     assert "Safe mode" in readme and "checklist" in readme.lower()
     assert "1.5 m in radius" in readme and "within 2 m" in readme and "no command timeout" in readme
     assert "press Stop first" in readme and "lift the robot" not in readme and "long USB extension" not in readme
     assert "SCOUT_OPENROUTER_URL` is a test hook only" in readme and "1.2 m" in readme
+    assert "## Honest description" in readme and "## Limits" in readme
     for claim in ("zero-shot", "autonomous navigation", "end-to-end", "the model controls the motors"):
         assert claim not in readme.replace("Don't say", "").split("## Honest", 1)[0].lower()
+
+
+def test_the_readme_prices_match_the_app(main):
+    readme = _words(APP_DIR / "README.md")
+    worst = main.worst_case_decision(main.DEFAULT_MODEL, main.DEFAULT_FALLBACK)
+    assert f"${worst:.2f}" in readme                      # the most one step reserves
+    assert f"${main.DEFAULT_MAX_COST_USD:.2f}" in readme
+    assert "($4 and $20" in readme and main.PRICES_PER_M[main.DEFAULT_MODEL] == (4.0, 20.0)
+    from monorobot.sdk import models
+
+    assert models.PRICES[main.DEFAULT_FALLBACK] == main.PRICES_PER_M[main.DEFAULT_FALLBACK] == (0.10, 0.50)
 
 
 def test_network_is_declared(main):
     import tomllib
 
-    tool = tomllib.loads(_words(APP_DIR / "pyproject.toml"))["tool"]["monorobot"]
+    project = tomllib.loads(_words(APP_DIR / "pyproject.toml"))
+    tool = project["tool"]["monorobot"]
     assert tool["network"] is True and tool["license"] == "Apache-2.0"
+    assert tool["inputs"] == ["text"] and tool["robots"] == ["irobot_create2"]
+    assert tool["api_keys"] == [{"name": "model", "providers": ["openrouter"], "required": True,
+                                 "description": tool["api_keys"][0]["description"]}]
+    assert project["project"]["version"] == "0.1.0" and tool["whats_new"] == "First version."
+    assert project["project"]["description"] == tool["description"]
+    assert main.KEY_SLOT == "model"
     assert yaml.safe_load(_words(APP_DIR / "robot.yaml"))["robot"] == {"type": "irobot_create2", "isolate": True,
                                                                          "kwargs": {}}
 
 
 def test_the_tests_never_see_the_real_monorobot_home(main, tmp_path):
-    assert main.monorobot_home().resolve().is_relative_to(tmp_path.resolve())
+    import os
+
+    assert main.data_dir().resolve().is_relative_to(tmp_path.resolve())
+    assert Path(os.environ["MONOROBOT_HOME"]).resolve().is_relative_to(tmp_path.resolve())
     assert not StandIn.__module__.startswith("monorobot")

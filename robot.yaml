@@ -7,4 +7,5 @@ devices:
   - name: front_cam
     type: camera
     required: true
+    description: a webcam low on the Create 2's front, facing ahead
     kwargs: {resolution: [1280, 720]}

@@ -70,21 +70,28 @@ def main() -> ModuleType:
     return load_main()
 
 
+RUN_ENV = ("MONOROBOT_APP_DATA", "MONOROBOT_RUN_INPUT", "MONOROBOT_API_KEYS", "MONOROBOT_SERVE_REPORT",
+           "OPENROUTER_API_KEY")
+
+
 @pytest.fixture(autouse=True)
 def _sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, main: ModuleType) -> None:
-    """MONOROBOT_HOME in the test's temp folder, no key in the environment, no tokens, the sim-only interlock on.
+    """MONOROBOT_HOME and the app's data folder in the test's temp folder, no key, no tokens, the sim-only
+    interlock on, and a run input file as Robot App Store makes one (``ask()`` writes to it).
 
-    HOME is left alone: the app reads MONOROBOT_HOME first, and this checks that the key file
-    and the data folder it would use are inside the temp folder before the test starts. The
-    voice program is a path that doesn't exist, so nothing is ever spoken.
+    HOME is left alone, and this checks that the data folder is inside the temp folder before the test starts.
+    The voice program is a path that doesn't exist, so nothing is ever spoken.
     """
     monkeypatch.setenv("MONOROBOT_HOME", str(tmp_path / "monorobot-home"))
-    for name in ("MONOROBOT_APP_DATA", main.KEY_ENV, main.BASE_URL_ENV, "SSL_CERT_FILE", *TOKEN_VARS):
+    for name in (*RUN_ENV, main.BASE_URL_ENV, "SSL_CERT_FILE", *TOKEN_VARS):
         monkeypatch.delenv(name, raising=False)
     for name, value in SIM_ONLY_SWITCHES.items():
         monkeypatch.setenv(name, value)
-    for path in (main.key_file(), main.data_dir(), main.monorobot_home()):
-        assert path.resolve().is_relative_to(tmp_path.resolve()), f"{path} is outside the temp folder"
+    monkeypatch.setenv("MONOROBOT_APP_DATA", str(tmp_path / "app-data"))
+    run_input = tmp_path / "run.input.jsonl"
+    run_input.write_text("")
+    monkeypatch.setenv("MONOROBOT_RUN_INPUT", str(run_input))
+    assert main.data_dir().resolve().is_relative_to(tmp_path.resolve()), "the data folder is outside the temp folder"
     monkeypatch.setattr(main, "SAY", str(tmp_path / "no-say-here"))
     monkeypatch.setattr(main, "OPENROUTER_BASE", "http://127.0.0.1:9/api/v1")   # nothing listens there
 
@@ -394,12 +401,19 @@ def make_app(main: ModuleType, robot: Any, brain: Any, clock: Callable[[], float
 
 
 def ask(main: ModuleType, text: str) -> Path:
-    """What the README's ``ask`` helper does: the mission into ``request.txt``."""
-    folder = main.data_dir()
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "request.txt"
-    path.write_text(text + "\n")
+    """What typing in the Run view does: one line in the run's input file, as serve writes it."""
+    path = Path(os.environ["MONOROBOT_RUN_INPUT"])
+    seq = len(path.read_text().splitlines()) + 1
+    with path.open("a") as handle:
+        handle.write(json.dumps({"seq": seq, "at": int(time.time() * 1000), "kind": "text", "text": text}) + "\n")
     return path
+
+
+def give_key(monkeypatch: pytest.MonkeyPatch, key: str = FAKE_KEY) -> None:
+    """The made-up key in the ``model`` slot, as Robot App Store or ``monorobot start`` gives it."""
+    slots = {"model": {"provider": "openrouter", "env": "OPENROUTER_API_KEY"}}
+    monkeypatch.setenv("MONOROBOT_API_KEYS", json.dumps(slots))
+    monkeypatch.setenv("OPENROUTER_API_KEY", key)
 
 
 def write_settings(main: ModuleType, **values: Any) -> None:
@@ -720,7 +734,7 @@ def engine_has_sensors() -> bool:
 
 def sandbox_env(tmp_path: Path, **extra: str) -> dict[str, str]:
     """An engine process's environment: monorobot home under the temp folder, no tokens, no key but the made-up one."""
-    env = {k: v for k, v in os.environ.items() if k not in (*TOKEN_VARS, "MONOROBOT_APP_DATA", "OPENROUTER_API_KEY")}
+    env = {k: v for k, v in os.environ.items() if k not in (*TOKEN_VARS, *RUN_ENV)}
     env["MONOROBOT_HOME"] = str(tmp_path / "proc-monorobot-home")
     env.update(SIM_ONLY_SWITCHES)
     env.update(extra)

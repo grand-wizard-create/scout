@@ -2,16 +2,16 @@
 
 You give it a mission ("find the red backpack"). Scout takes a picture with the camera on the
 robot's front and sends it, with the mission, to a vision model through OpenRouter. The model
-picks the next move from seven fixed ones (forward 0.25 m or 0.5 m, back 0.2 m, or a turn on the
-spot of 30 or 90 degrees either way), or answers ``found`` or ``give_up``. Scout runs the move
+picks the next move from seven fixed ones (forward 0.25 m or 0.5 m, back 0.1 m right after a bump only,
+or a turn on the spot of 30 or 90 degrees either way), or answers ``found`` or ``give_up``. Scout runs the move
 itself, closed on the wheel odometry, stops, waits half a second and looks again. The robot is
 stopped while the model thinks, and the model never sends a speed or a distance.
 
 The rails, all in this file:
 
 - Every drive is 0.12 m/s and every turn 0.6 rad/s; ``_drive()`` refuses anything over 0.15 m/s
-  or 0.8 rad/s. No move is longer than 0.5 m, and no drive may end more than 3 m from where the
-  mission began. Each move ends by 1.5 times its expected time plus 0.5 s; a guard thread stops
+  or 0.8 rad/s. No move is longer than 0.5 m, and no drive may end more than 1.2 m from where the
+  run began, by the wheel odometry. Each move ends by 1.5 times its expected time plus 0.5 s; a guard thread stops
   the wheels if one ever runs a second past that.
 - A mission ends after 25 steps or 4 minutes, at a fourth turn in a row with no forward move, or
   when the model's spend reaches the run's budget. A run ends after 15 minutes.
@@ -23,16 +23,18 @@ The rails, all in this file:
   charger. When the engine passes the robot's sensors to the app (``get_sensors()``), Scout
   also stops at once on a bump and backs off 10 cm, and ends the mission at a cliff, a wheel
   drop or anything but Safe mode, without driving again.
-- A Stop (the window's, or Ctrl+C) ends it at once; the engine stops the wheels.
+- A Stop (the window's, or Ctrl+C) ends it at once; the engine stops the wheels. Typing ``stop`` in the
+  Run view stops the wheels and ends the run too.
 
 The work runs as phases in ``loop()`` (``waiting``, ``looking``, ``thinking``, ``moving``,
 ``settling``), so a Stop lands on any tick. The model call runs on a thread of its own.
 
-The OpenRouter key comes from ``OPENROUTER_API_KEY``, else from
-``~/.monorobot/secrets/openrouter.key`` (under ``MONOROBOT_HOME``), which must be yours and
-readable by no one else (mode 0600 or 0400). It is kept in memory only and never logged.
-The mission comes from ``request.txt`` in the app's data folder (the ``ask`` helper in the README
-writes it), else from ``settings.json``'s ``mission``. HTTP is the standard library's.
+The OpenRouter key comes from the app's ``model`` key slot (``[tool.monorobot.api_keys]``) through the SDK's
+``api_key("model")``: Robot App Store passes the key picked for it as ``OPENROUTER_API_KEY``, and
+``monorobot start`` in a terminal fills the slot from an exported ``OPENROUTER_API_KEY``. It is kept in memory
+only and never logged. The mission is what the person types in the Run view (the SDK's inbox; from a terminal,
+each save of ``request.txt`` in the app's data folder), else ``settings.json``'s ``mission``. HTTP is the
+standard library's.
 """
 
 from __future__ import annotations
@@ -44,7 +46,6 @@ import math
 import os
 import re
 import ssl
-import stat
 import subprocess
 import sys
 import threading
@@ -102,7 +103,6 @@ MAX_BUMPS = 3                # per mission
 MIN_BATTERY_PCT = 20.0
 THINK_LIMIT_S = 60.0         # one decision, its fallback included, ends by then
 NO_PICTURE_S = 5.0
-REQUEST_POLL_S = 0.5         # request.txt is checked twice a second
 WAITING_NOTE_S = 30.0
 DEFAULT_MAX_COST_USD = 2.00
 MAX_COST_CAP_USD = 20.00
@@ -137,7 +137,8 @@ PRICES_PER_M: dict[str, tuple[float, float]] = {
 }
 UNKNOWN_PRICE = (10.0, 50.0)
 MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._:-]*")
-KEY_ENV = "OPENROUTER_API_KEY"
+KEY_SLOT = "model"           # [[tool.monorobot.api_keys]] name in pyproject.toml
+KEY_ENV = "OPENROUTER_API_KEY"   # the variable that slot's key arrives in
 KEY_SHAPE = re.compile(r"sk-or-[A-Za-z0-9_-]+")
 HIDDEN = "[key hidden]"
 SAY = "/usr/bin/say"
@@ -257,7 +258,7 @@ SYSTEM_PROMPT = "\n".join([
 ])
 
 
-# --------------------------------------------------------------------------- files: the key, settings, the request
+# --------------------------------------------------------------------------- the key, settings, typed words
 
 
 class ScoutCannotStart(RuntimeError):
@@ -268,17 +269,9 @@ class KeyProblem(ScoutCannotStart):
     """The OpenRouter key can't be used. The message never holds the key."""
 
 
-def monorobot_home() -> Path:
-    return Path(os.environ.get("MONOROBOT_HOME") or Path.home() / ".monorobot").expanduser()
-
-
-def key_file() -> Path:
-    return monorobot_home() / "secrets" / "openrouter.key"
-
-
 def data_dir() -> Path:
-    """This app's data folder: ``MONOROBOT_APP_DATA`` under Robot App Store, else ``<monorobot home>/data/scout``."""
-    return Path(os.environ.get("MONOROBOT_APP_DATA") or monorobot_home() / "data" / APP_NAME)
+    """This app's data folder: ``MONOROBOT_APP_DATA`` under Robot App Store, else ``data/`` (a terminal run)."""
+    return Path(os.environ.get("MONOROBOT_APP_DATA") or "data").expanduser()
 
 
 def shown(path: Path) -> str:
@@ -288,53 +281,22 @@ def shown(path: Path) -> str:
     return "~" + text[len(home):] if home and text.startswith(home + os.sep) else text
 
 
-def read_key(env: Mapping[str, str] | None = None, path: Path | None = None) -> str:
-    """The OpenRouter key: ``OPENROUTER_API_KEY``, else the key file. ``KeyProblem`` says what to fix.
+def read_key() -> str:
+    """The OpenRouter key from the ``model`` slot, through the SDK. ``KeyProblem`` says what to do; never the key."""
+    from monorobot.sdk.api_keys import MissingApiKey, api_key
 
-    The file must be a plain file (not a link), owned by this user, with no access for anyone else
-    (0600 or 0400). The key is never put in a message.
-    """
-    env = os.environ if env is None else env
-    key = (env.get(KEY_ENV) or "").strip()
-    if key:
-        _check_key_text(key, KEY_ENV)
-        return key
-    path = key_file() if path is None else path
-    where = shown(path)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    except FileNotFoundError:
-        raise KeyProblem(
-            f"No OpenRouter key: set {KEY_ENV}, or write the key to {where} (see the README)."
-        ) from None
-    except OSError as exc:
-        raise KeyProblem(f"Can't open {where} ({exc.strerror}): it must be a plain file, not a link.") from None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise KeyProblem(f"{where} is not a plain file.")
-        if info.st_uid != os.getuid():
-            raise KeyProblem(f"{where} belongs to another user. Write it again as yourself (see the README).")
-        if info.st_mode & 0o077:
-            raise KeyProblem(
-                f"{where} can be read by other users of this computer, so Scout won't use it. "
-                f"Fix it with: chmod 600 {where}"
-            )
-        if info.st_size > 4096:
-            raise KeyProblem(f"{where} is too big to be a key.")
-        raw = os.read(fd, 4097)
-    finally:
-        os.close(fd)
-    key = raw.decode("utf-8", "replace").strip()
-    if not key:
-        raise KeyProblem(f"{where} is empty. Write the key again (see the README).")
-    _check_key_text(key, where)
+        key = api_key(KEY_SLOT)
+    except MissingApiKey as exc:
+        raise KeyProblem(f"Scout needs an OpenRouter key to drive. {exc}") from None
+    if len(key) > 512 or any(ch.isspace() or not ch.isprintable() for ch in key):
+        raise KeyProblem("The OpenRouter key doesn't look like a key (spaces, more than one line, or too long).")
     return key
 
 
-def _check_key_text(key: str, where: str) -> None:
-    if len(key) > 512 or any(ch.isspace() or not ch.isprintable() for ch in key):
-        raise KeyProblem(f"The key in {where} doesn't look like a key (spaces, more than one line, or too long).")
+def is_stop(text: str) -> bool:
+    """Typed words that mean Stop: ``stop``, any case, with or without a full stop or ``!``."""
+    return text.strip().strip(".!").strip().lower() == "stop"
 
 
 def redact(text: str, secrets: tuple[str, ...] = ()) -> str:
@@ -439,41 +401,6 @@ def load_settings(path: Path) -> tuple[Settings, list[str]]:
         else:
             warnings.append(f"settings: {clean_text(name, 40)!r} is not a Scout setting; ignored.")
     return settings, warnings
-
-
-class RequestFile:
-    """``request.txt``: each change (time or size) is a new mission. Read at most twice a second."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._seen: tuple[int, int] | None = None
-        self._next = 0.0
-
-    def _stamp(self) -> tuple[int, int] | None:
-        try:
-            info = self.path.stat()
-        except OSError:
-            return None
-        return info.st_mtime_ns, info.st_size
-
-    def read(self) -> str:
-        """The mission in the file now (``""`` when none), and it counts as seen."""
-        self._seen = self._stamp()
-        try:
-            return clean_text(self.path.read_text(encoding="utf-8", errors="replace"), MISSION_MAX)
-        except OSError:
-            return ""
-
-    def changed(self, now: float) -> str | None:
-        """A new mission when the file changed since it was last read, else None."""
-        if now < self._next:
-            return None
-        self._next = now + REQUEST_POLL_S
-        stamp = self._stamp()
-        if stamp is None or stamp == self._seen:
-            return None
-        text = self.read()
-        return text or None
 
 
 # --------------------------------------------------------------------------- the picture
@@ -639,7 +566,8 @@ def _ssl_context() -> ssl.SSLContext:
 
 _STATUS_WORDS = {
     400: "OpenRouter refused the request (400)",
-    401: "OpenRouter says the key is not valid (401). Check the key file or OPENROUTER_API_KEY",
+    401: ("OpenRouter says the key is not valid (401). Pick another key for Scout in Robot App Store, Settings, "
+          "API keys (in a terminal: OPENROUTER_API_KEY)"),
     402: "The OpenRouter key has no credit left (402). Add credit, or raise the key's limit",
     403: "OpenRouter refused this request (403): moderation, or the key's own limit",
     408: "OpenRouter timed out (408)",
@@ -1041,7 +969,8 @@ class OdometryProblem(RuntimeError):
 
 class Scout(App):
     """Phases in ``loop()``: ``waiting`` (no mission yet), ``looking``, ``thinking``, ``moving``, ``settling``,
-    ``ended``. Tests may set ``brain``, ``voice``, ``clock`` and ``inline`` (model calls on the loop's thread)."""
+    ``ended``. Tests may set ``brain``, ``voice``, ``clock``, ``inline`` (model calls on the loop's thread) and
+    ``make_inbox``."""
 
     brain: Any = None
     voice: Voice | None = None
@@ -1050,6 +979,10 @@ class Scout(App):
     @staticmethod
     def clock() -> float:
         return time.monotonic()
+
+    def make_inbox(self) -> Any:
+        """What the person types: the SDK's inbox (the Run view's text box, or ``request.txt`` in a terminal)."""
+        return self.inbox
 
     # ----------------------------------------------------------------- setup
 
@@ -1105,11 +1038,10 @@ class Scout(App):
         except ModelError as exc:
             self._refuse(f"OpenRouter key check failed: {exc}.")
 
-        self.requests = RequestFile(self.data / "request.txt")
-        first = self.requests.read() or self.settings.mission
+        self.messages = self.make_inbox()
         now = self.clock()
         self.run_started = now
-        self.pending: str | None = first or None
+        self.pending: str | None = self.settings.mission or None
         self.mission: Mission | None = None
         self.moving: Moving | None = None
         self.thinking: Pending | None = None
@@ -1158,15 +1090,22 @@ class Scout(App):
     # ----------------------------------------------------------------- the loop
 
     def loop(self) -> None:
+        if self.phase == "ended":
+            return
         now = self.clock()
         if now - self.run_started > RUN_TIME_S:
             self._end(f"Scout has run for {RUN_TIME_S / 60:.0f} minutes, its limit for one run.")
             return
-        new = self.requests.changed(now)
-        if new:
-            self.pending = new
+        for message in self.messages.poll():
+            text = clean_text(message.text, MISSION_MAX)
+            if not text:
+                continue
+            if is_stop(text):
+                self._end("You typed stop.")
+                return
+            self.pending = text
             if self.mission is not None:
-                log.info('New mission received: "%s". It starts after this step.', new)
+                log.info('New mission received: "%s". It starts after this step.', text)
         try:
             getattr(self, f"_{self.phase}")(now)
         except OdometryProblem as exc:
@@ -1176,7 +1115,11 @@ class Scout(App):
         if self.pending:
             self._start_mission(self.pending, now)
         elif now >= self.next_waiting_note:
-            log.info("Waiting for a mission. In a terminal: ask find the red backpack")
+            if getattr(self.messages, "source", "run") == "request_file":
+                log.info("Waiting for a mission: save one in %s, for example: find the red backpack",
+                         shown((self.data / "request.txt").resolve()))
+            else:
+                log.info("Waiting for a mission: type one, for example: find the red backpack")
             self.next_waiting_note = now + WAITING_NOTE_S
 
     def _start_mission(self, text: str, now: float) -> None:
