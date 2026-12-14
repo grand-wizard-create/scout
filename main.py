@@ -24,7 +24,7 @@ The rails, all in this file:
   also stops at once on a bump and backs off 10 cm, and ends the mission at a cliff, a wheel
   drop or anything but Safe mode, without driving again.
 - A Stop (the window's, or Ctrl+C) ends it at once; the engine stops the wheels. Typing ``stop`` in the
-  Run view stops the wheels and ends the run too.
+  Run view stops the wheels and ends the whole run: Scout does one mission per run, so it is like any other end.
 
 The work runs as phases in ``loop()`` (``waiting``, ``looking``, ``thinking``, ``moving``,
 ``settling``), so a Stop lands on any tick. The model call runs on a thread of its own.
@@ -33,8 +33,8 @@ The OpenRouter key comes from the app's ``model`` key slot (``[tool.monorobot.ap
 ``api_key("model")``: Robot App Store passes the key picked for it as ``OPENROUTER_API_KEY``, and
 ``monorobot start`` in a terminal fills the slot from an exported ``OPENROUTER_API_KEY``. It is kept in memory
 only and never logged. The mission is what the person types in the Run view (the SDK's inbox; from a terminal,
-each save of ``request.txt`` in the app's data folder), else ``settings.json``'s ``mission``. HTTP is the
-standard library's.
+each save of ``request.txt`` in the app's data folder). Scout never drives before a mission is typed. HTTP is
+the standard library's.
 """
 
 from __future__ import annotations
@@ -357,7 +357,6 @@ class Settings:
     fallback_model: str = DEFAULT_FALLBACK
     effort: str = DEFAULT_EFFORT
     max_cost_usd: float = DEFAULT_MAX_COST_USD
-    mission: str = ""
     speak: bool = True
 
 
@@ -396,7 +395,8 @@ def load_settings(path: Path) -> tuple[Settings, list[str]]:
                     f"settings: max_cost_usd must be a number above 0 and at most {MAX_COST_CAP_USD:.0f}; ignored."
                 )
         elif name == "mission":
-            settings.mission = clean_text(value, MISSION_MAX)
+            warnings.append("settings: mission is no longer used, and Scout won't start on it; "
+                            "type it in the Run view instead (from a terminal, save it in request.txt).")
         elif name == "speak":
             if isinstance(value, bool):
                 settings.speak = value
@@ -1045,7 +1045,7 @@ class Scout(App):
 
         now = self.clock()
         self.run_started = now
-        self.pending: str | None = self.settings.mission or None
+        self.pending: str | None = None              # only a typed mission starts Scout
         self.mission: Mission | None = None
         self.moving: Moving | None = None
         self.thinking: Pending | None = None
@@ -1105,7 +1105,7 @@ class Scout(App):
             if not text:
                 continue
             if is_stop(text):
-                self._end("You typed stop.")
+                self._end("You typed stop. Scout does one mission per run, so the run is over.")
                 return
             self.pending = text
             if self.mission is not None:

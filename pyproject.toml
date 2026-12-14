@@ -1,6 +1,6 @@
 [project]
 name = "scout"
-version = "0.1.0"
+version = "0.1.1"
 description = "The iRobot Create 2 looks for something you name, one short, slow move at a time: each step a vision model looks through the camera and picks one of seven moves; the robot stands still while it thinks. Preview: tested only with a stand-in model and a simulated Create 2, not yet run on a real robot."
 requires-python = ">=3.12"
 dependencies = ["monorobot"]
@@ -12,7 +12,7 @@ license = "Apache-2.0"
 network = true
 robots = ["irobot_create2"]
 inputs = ["text"]
-whats_new = "First version."
+whats_new = "Scout only drives after you type a mission: the mission setting is gone."
 
 [[tool.monorobot.api_keys]]
 name = "model"

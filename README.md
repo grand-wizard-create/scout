@@ -89,7 +89,7 @@ the log show OpenRouter's own figure once Scout runs for real. Give the key a cr
   ends the mission: something is in the way, or the robot's own safety stop fired.
 - **Battery.** Scout won't start below 20%.
 - **Stop** in the window, or Ctrl+C in a terminal, stops the wheels at once. Typing `stop` stops
-  the wheels and ends the run, like any other end of a mission.
+  the wheels and ends the whole run, like any other end of a mission (one mission per run).
 
 ## Safe mode and the bumpers
 
@@ -177,7 +177,9 @@ Don't edit the app's own `robot.yaml`: an update replaces it.
 
 In Robot App Store, click Stop (or press Space or Esc): the wheels stop at once and nothing the
 app sends after that moves the robot. In a terminal, press Ctrl+C: the wheels stop and the app
-ends. Typing `stop` stops the wheels and ends the run, like any other end of a mission. If
+ends. Typing `stop` stops the wheels and ends the whole run, not just the mission: Scout does one
+mission per run, so it is like any other end. The log says "You typed stop. Scout does one mission
+per run, so the run is over." If
 anything looks wrong, press Stop first. If the robot still moves (the cable came out, say), pick
 it up: its wheels drop and Safe mode stops them.
 
@@ -190,11 +192,13 @@ separate.
 
 ```json
 {"model": "anthropic/claude-opus-5.5", "fallback_model": "anthropic/claude-haiku-5.5",
- "effort": "low", "max_cost_usd": 2.0, "speak": true, "mission": "find the red backpack"}
+ "effort": "low", "max_cost_usd": 2.0, "speak": true}
 ```
 
-`effort` is `low`, `medium` or `high`. `max_cost_usd` is at most 20. `mission` starts that mission
-as soon as Scout is ready, with nothing typed. A bad value is ignored with a warning. If the pauses
+`effort` is `low`, `medium` or `high`. `max_cost_usd` is at most 20. A bad value is ignored with a
+warning. There is no `mission` setting: Scout never drives until you type a mission (from a
+terminal, save one in `request.txt`). An old `settings.json` that still has `mission` is ignored
+for that key, and the log says to type the mission instead. If the pauses
 are too long, try `"model": "anthropic/claude-haiku-5.5"`. A model Scout's own price table doesn't
 list is priced at $10 and $50 per million tokens, so Scout holds back more for each step.
 
@@ -218,14 +222,16 @@ Store never passes it to an app.
 7. Put a big, colourful target (the red backpack) on the floor about 1.3 m straight ahead.
 8. Run, hand near Stop. In the log, check in order: "Battery N%.", "Bumpers: readable",
    "Model anthropic/claude-opus-5.5 at effort low", "OpenRouter key works..." (if it says no credit
-   limit is set, stop and set one first), "Waiting for a mission". Type `find the red backpack`,
+   limit is set, stop and set one first), "Waiting for a mission". Wait 10 seconds: nothing moves
+   until you type a mission. Type `find the red backpack`,
    then check "Mission: ...", "step 1 | Looking...", then a step line, a beep and one short move.
 9. Check one move with a tape measure: after `forward_short` the log says "drove 0.25 m" and the
    robot moved about 25 cm; after a 90 degree turn it faces about 90 degrees away. Note any
    difference.
 10. Press Stop during a move: the wheels stop at once. Run again and press Stop during
     "Looking...": the run ends and nothing moves. Run again and type `stop` during a move: the
-    wheels stop and the run ends.
+    wheels stop and the whole run ends ("You typed stop. Scout does one mission per run, so the
+    run is over."). Click Run again for the next mission.
 11. Let a mission run to the end. Write down the steps it took, whether it found the target, the
     seconds per step and the cost per step from the step lines.
 12. Then put the target to the side, then behind the robot, so it has to turn to find it. Keep
@@ -245,7 +251,8 @@ real model:
 - They cover every move and its caps, the leash, the time limits and the guard, the bump and cliff
   stops, the step, time, turn and money budgets, answers it can't use, a model that fails or never
   answers, Stop and Ctrl+C during a move and while the model thinks, typed missions and typed
-  `stop`, `request.txt` in a terminal, the key from the "model" slot, and the built package.
+  `stop`, no drive before a mission is typed (an old `mission` setting is ignored), `request.txt`
+  in a terminal, the key from the "model" slot, and the built package.
 - **It has not yet run on a real Create 2**, with a real camera, or with a real model call. How
   long a step takes, what it really costs, and how often it finds the target are not measured yet.
 

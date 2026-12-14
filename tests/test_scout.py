@@ -49,6 +49,8 @@ from .conftest import (
     write_settings,
 )
 
+WHATS_NEW = "Scout only drives after you type a mission: the mission setting is gone."
+TYPED_STOP = "You typed stop. Scout does one mission per run, so the run is over."
 TICKS = 20 * 60 * 5          # five minutes at 20 Hz: more than any mission takes
 
 
@@ -162,11 +164,32 @@ def test_an_ask_while_waiting_starts_the_mission(main):
     assert "Mission: find the blue chair" in brain.asked[0][1]
 
 
-def test_the_mission_can_come_from_the_settings(main):
-    write_settings(main, mission="find the green ball")
+def test_an_old_mission_setting_moves_nothing_and_says_to_type_it(main, caplog):
+    write_settings(main, mission="find the green ball", speak=False)
+    app, robot, brain, clock = _setup(main, ["forward_long"], mission="")
+    with caplog.at_level("INFO", logger="scout"):
+        _run(app, clock, n=20 * 60 * 2)
+    assert _drives(robot) == [] and brain.asked == [] and app.phase == "waiting" and app.pending is None
+    assert robot.x == 0.0 and robot.y == 0.0
+    said = [r.getMessage() for r in caplog.records if "mission is no longer used" in r.getMessage()]
+    assert said == ["settings: mission is no longer used, and Scout won't start on it; "
+                    "type it in the Run view instead (from a terminal, save it in request.txt)."]
+    assert "green ball" not in caplog.text and app.settings.speak is False      # the other keys still count
+
+
+def test_nothing_drives_until_a_mission_is_typed(main):
     app, robot, brain, clock = _setup(main, ["found"], mission="")
-    _run(app, clock)
-    assert "Mission: find the green ball" in brain.asked[0][1]
+    asked = []
+
+    def each(app):
+        still_while_thinking(app)
+        if app.tick < 600:
+            assert _drives(robot) == [] and brain.asked == [] and app.phase == "waiting"
+        elif not asked:
+            asked.append(ask(main, "find the blue chair"))
+
+    run_ticks(app, clock, TICKS, each=each)
+    assert brain.asked and "Mission: find the blue chair" in brain.asked[0][1]
 
 
 def test_typed_stop_while_waiting_ends_the_run_and_moves_nothing(main, caplog):
@@ -174,7 +197,7 @@ def test_typed_stop_while_waiting_ends_the_run_and_moves_nothing(main, caplog):
     with caplog.at_level("INFO", logger="scout"):
         _run(app, clock, n=100)
     assert _drives(robot) == [] and brain.asked == [] and app.phase == "ended"
-    assert _ended(caplog) == "Run ended: You typed stop."            # no mission was under way
+    assert _ended(caplog) == f"Run ended: {TYPED_STOP}"            # no mission was under way
 
 
 def test_typed_stop_during_a_move_stops_the_wheels_at_once(main, caplog):
@@ -189,7 +212,7 @@ def test_typed_stop_during_a_move_stops_the_wheels_at_once(main, caplog):
     with caplog.at_level("INFO", logger="scout"):
         run_ticks(app, clock, TICKS, each=each)
     assert len(_drives(robot)) == 1 and not robot.moving() and len(brain.asked) == 1
-    assert robot.x < 0.5 and _ended(caplog) == "Mission ended: You typed stop."
+    assert robot.x < 0.5 and _ended(caplog) == f"Mission ended: {TYPED_STOP}"
 
 
 def test_empty_typed_words_are_ignored(main):
@@ -1014,7 +1037,7 @@ def test_built_package_holds_only_the_app(tmp_path):
     assert {"main.py", "robot.yaml", "pyproject.toml", "README.md", "manifest.json"} <= set(names)
     assert not any(n.startswith("tests") or n.endswith(".key") for n in names)
     assert b"sk-or-v1-" not in packed
-    assert manifest["name"] == "scout" and manifest["version"] == "0.1.0"
+    assert manifest["name"] == "scout" and manifest["version"] == "0.1.1"
     assert manifest["compat"]["robots"] == ["irobot_create2"]
     assert manifest["inputs"] == ["text"]
     (slot,) = manifest["api_keys"]
@@ -1022,7 +1045,7 @@ def test_built_package_holds_only_the_app(tmp_path):
     assert 0 < len(slot["description"]) <= 120
     assert manifest["description"].endswith("Preview: tested only with a stand-in model and a simulated Create 2, "
                                             "not yet run on a real robot.")
-    assert manifest["whats_new"] == "First version." and manifest["permissions"]["network"] is True
+    assert manifest["whats_new"] == WHATS_NEW and manifest["permissions"]["network"] is True
     (camera,) = manifest["cameras"]
     assert camera["name"] == "front_cam" and camera["required"] is True
     assert "low on the Create 2" in camera["description"]
@@ -1075,7 +1098,7 @@ def test_network_is_declared(main):
     assert tool["inputs"] == ["text"] and tool["robots"] == ["irobot_create2"]
     assert tool["api_keys"] == [{"name": "model", "providers": ["openrouter"], "required": True,
                                  "description": tool["api_keys"][0]["description"]}]
-    assert project["project"]["version"] == "0.1.0" and tool["whats_new"] == "First version."
+    assert project["project"]["version"] == "0.1.1" and tool["whats_new"] == WHATS_NEW
     assert project["project"]["description"] == tool["description"]
     assert main.KEY_SLOT == "model"
     assert yaml.safe_load(_words(APP_DIR / "robot.yaml"))["robot"] == {"type": "irobot_create2", "isolate": True,

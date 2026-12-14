@@ -116,8 +116,8 @@ def test_settings_take_good_values_and_warn_on_bad_ones(main, tmp_path):
     settings, warnings = main.load_settings(path)
     assert settings.model == "openai/gpt-6-astra" and settings.fallback_model == HAIKU
     assert settings.effort == "low" and settings.max_cost_usd == 2.0 and settings.speak is True
-    assert settings.mission == "find the red backpack"
-    assert len(warnings) == 5
+    assert not hasattr(settings, "mission")
+    assert len(warnings) == 6 and any("mission is no longer used" in w for w in warnings)
 
 
 def test_broken_settings_fall_back_to_the_defaults(main, tmp_path):
